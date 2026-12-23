@@ -46,6 +46,7 @@ pub struct StatusCounts {
 #[derive(Clone, Debug, Default)]
 pub struct UnifiedStore {
     projects: HashMap<String, ProjectSnapshot>,
+    pending_health: HashMap<String, RepoHealth>,
     index: GraphIndex,
     recently_unblocked: HashMap<BeadKey, DateTime<Utc>>,
 }
@@ -96,7 +97,12 @@ impl UnifiedStore {
             .projects
             .get(&project_id)
             .map(|p| p.health.clone())
+            .or_else(|| self.pending_health.remove(&project_id))
             .unwrap_or(RepoHealth::Polling { reason: None });
+        let last_error = match &existing_health {
+            RepoHealth::Error(msg) => Some(msg.clone()),
+            _ => None,
+        };
 
         let mut bead_map = HashMap::with_capacity(beads.len());
         for mut bead in beads {
@@ -116,7 +122,7 @@ impl UnifiedStore {
                 statuses,
                 types,
                 last_loaded_at: Some(loaded_at),
-                last_error: None,
+                last_error,
             },
         );
 
@@ -126,17 +132,21 @@ impl UnifiedStore {
     /// Update the live/polling/error health state for a project.
     pub fn set_project_health(&mut self, project_id: &str, health: RepoHealth) {
         if let Some(snapshot) = self.projects.get_mut(project_id) {
+            self.pending_health.remove(project_id);
             match &health {
                 RepoHealth::Error(msg) => snapshot.last_error = Some(msg.clone()),
                 RepoHealth::Live => snapshot.last_error = None,
                 RepoHealth::Polling { .. } | RepoHealth::Syncing => {}
             }
             snapshot.health = health;
+        } else {
+            self.pending_health.insert(project_id.to_owned(), health);
         }
     }
 
     /// Remove a project snapshot and rebuild the `GraphIndex`.
     pub fn remove_project(&mut self, project_id: &str) -> Option<ProjectSnapshot> {
+        self.pending_health.remove(project_id);
         let removed = self.projects.remove(project_id)?;
         self.recently_unblocked
             .retain(|k, _| k.project_id != project_id);
@@ -1218,5 +1228,39 @@ mod tests {
         assert_eq!(format_relative_age("2026-06-17T12:00:00Z", now), "in 2d");
         assert_eq!(format_relative_age("not-a-timestamp", now), "");
         assert_eq!(format_relative_age("", now), "");
+    }
+
+    #[test]
+    fn early_live_health_before_initial_snapshot_is_preserved() {
+        let mut store = UnifiedStore::new();
+        let now = Utc::now();
+
+        // Watcher reports Live before initial list_all snapshot lands.
+        store.set_project_health("p-live", RepoHealth::Live);
+        store.upsert_project_snapshot(
+            make_project("p-live", "LiveRepo", ProjectColor::Indigo),
+            vec![],
+            vec![],
+            vec![],
+            now,
+        );
+        assert_eq!(
+            store.project("p-live").map(|p| &p.health),
+            Some(&RepoHealth::Live)
+        );
+
+        // Watcher reports Polling with reason before initial snapshot lands.
+        let polling = RepoHealth::Polling {
+            reason: Some("journal disabled".to_owned()),
+        };
+        store.set_project_health("p-poll", polling.clone());
+        store.upsert_project_snapshot(
+            make_project("p-poll", "PollRepo", ProjectColor::Emerald),
+            vec![],
+            vec![],
+            vec![],
+            now,
+        );
+        assert_eq!(store.project("p-poll").map(|p| &p.health), Some(&polling));
     }
 }
