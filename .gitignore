@@ -4,3 +4,8 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Rust & macOS build artifacts
+/target
+/dist
+.DS_Store
