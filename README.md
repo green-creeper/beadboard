@@ -101,6 +101,16 @@
 
 ## Quick Start
 
+### Install via Homebrew (macOS Apple Silicon)
+
+```bash
+brew install --cask green-creeper/tap/beadboard
+```
+
+*(Until Apple notarization is added, if macOS Gatekeeper warns on first launch, run `xattr -dr com.apple.quarantine /Applications/Beadboard.app`.)*
+
+### Build from Source
+
 ```bash
 git clone https://github.com/green-creeper/beadboard.git
 cd beadboard
