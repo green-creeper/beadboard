@@ -87,6 +87,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
+echo "Code-signing ${APP_DIR} (ad-hoc bundle signature)..."
+codesign --force --deep --sign - "${APP_DIR}"
+
 echo "Creating release archive ${ARCHIVE_NAME}..."
 ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "${ARCHIVE_PATH}"
 (cd "${DIST_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
