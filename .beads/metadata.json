@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "beadboard",
+  "project_id": "d972e51a-afcc-4269-b74d-f4c4c17034b1"
+}
