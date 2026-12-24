@@ -181,6 +181,7 @@ pub enum DefaultView {
     Focus,
     Graph,
     Epics,
+    Knowledge,
 }
 
 /// Configuration for a single registered Beads repository.

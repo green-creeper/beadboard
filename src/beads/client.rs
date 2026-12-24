@@ -12,8 +12,9 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 
 use crate::beads::types::{
-    BdError, Bead, BeadDetail, CreateBeadInput, StatusCategory, StatusDef, UpdateBeadInput,
-    is_dolt_lock_message, is_schema_migration_message,
+    BdError, Bead, BeadDetail, CreateBeadInput, KnowledgeSnapshot, KvEntry, MemoryEntry,
+    RememberAction, RememberInput, RememberResult, StatusCategory, StatusDef, UpdateBeadInput,
+    is_dolt_lock_message, is_memory_budget_message, is_schema_migration_message,
 };
 
 const DEP_ID_PREFIXES: &[&str] = &[
@@ -239,41 +240,132 @@ impl BdClient {
         Ok(())
     }
 
+    /// Fetch both persistent memories (`memory.*` prefix stripped) and raw KV entries
+    /// in a single `bd kv list --json` call.
+    pub fn list_knowledge(&self, repo: &Path) -> Result<KnowledgeSnapshot, BdError> {
+        let args = build_kv_list_args(repo);
+        let value = self.run_json("kv list", &args, None)?;
+        parse_knowledge_json(value)
+    }
+
+    /// List all persistent memories via `bd memories --json`, sorted by key.
+    pub fn list_memories(&self, repo: &Path) -> Result<Vec<MemoryEntry>, BdError> {
+        let args = build_memories_args(repo);
+        let value = self.run_json("memories", &args, None)?;
+        parse_memories_json(value)
+    }
+
+    /// Recall a single persistent memory by key. Returns `Ok(None)` when not found.
+    pub fn recall(&self, repo: &Path, key: &str) -> Result<Option<MemoryEntry>, BdError> {
+        let args = build_recall_args(repo, key)?;
+        let output = self.exec("recall", &args, None)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if output.status.success() {
+            let value = unwrap_envelope(&stdout)?;
+            return parse_recall_json(value);
+        }
+
+        if let Ok(value) = unwrap_envelope(&stdout)
+            && is_explicit_not_found(&value)
+        {
+            return Ok(None);
+        }
+
+        Err(extract_command_error(
+            "recall",
+            output.status.code(),
+            &stdout,
+            &stderr,
+        ))
+    }
+
+    /// Write or update a persistent memory via `bd remember`.
+    pub fn remember(&self, repo: &Path, input: &RememberInput) -> Result<RememberResult, BdError> {
+        let args = build_remember_args(repo, input)?;
+        let (value, stderr) = self.run_json_with_stderr("remember", &args, None)?;
+        parse_remember_json(value, &stderr)
+    }
+
+    /// Delete a persistent memory by key. Returns `Ok(true)` if deleted, `Ok(false)` if missing.
+    pub fn forget(&self, repo: &Path, key: &str) -> Result<bool, BdError> {
+        let args = build_forget_args(repo, key)?;
+        let output = self.exec("forget", &args, None)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if let Ok(value) = unwrap_envelope(&stdout)
+            && let Some(deleted) = parse_forget_outcome(&value, output.status.success())
+        {
+            return Ok(deleted);
+        }
+
+        if output.status.success() {
+            return Err(BdError::ParseError(format!(
+                "unexpected forget response payload: {}",
+                stdout.trim()
+            )));
+        }
+
+        Err(extract_command_error(
+            "forget",
+            output.status.code(),
+            &stdout,
+            &stderr,
+        ))
+    }
+
+    /// Read a configuration value via `bd config get`. Returns `Ok(None)` when unset or missing.
+    pub fn config_get(&self, repo: &Path, key: &str) -> Result<Option<String>, BdError> {
+        let args = build_config_get_args(repo, key)?;
+        let output = self.exec("config get", &args, None)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if output.status.success() {
+            let value = unwrap_envelope(&stdout)?;
+            return parse_config_get_json(value);
+        }
+
+        let err = extract_command_error("config get", output.status.code(), &stdout, &stderr);
+        if is_config_missing_error(&err) {
+            return Ok(None);
+        }
+        Err(err)
+    }
+
     fn run_json(
         &self,
         command_name: &str,
         args: &[OsString],
         stdin_bytes: Option<&[u8]>,
     ) -> Result<Value, BdError> {
+        self.run_json_with_stderr(command_name, args, stdin_bytes)
+            .map(|(value, _)| value)
+    }
+
+    fn run_json_with_stderr(
+        &self,
+        command_name: &str,
+        args: &[OsString],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Result<(Value, String), BdError> {
         let output = self.exec(command_name, args, stdin_bytes)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         if !output.status.success() {
-            // `bd` with BD_JSON_ENVELOPE=1 may emit an `{ "ok": false, "error": ... }` envelope on stdout.
-            if let Err(err) = unwrap_envelope(&stdout)
-                && !matches!(err, BdError::ParseError(_))
-            {
-                return Err(enrich_envelope_error(
-                    command_name,
-                    output.status.code(),
-                    err,
-                    &stderr,
-                ));
-            }
-            let detail = if stderr.trim().is_empty() {
-                stdout.trim().to_owned()
-            } else {
-                stderr.trim().to_owned()
-            };
-            return Err(classify_command_error(
-                command_name.to_owned(),
+            return Err(extract_command_error(
+                command_name,
                 output.status.code(),
-                detail,
+                &stdout,
+                &stderr,
             ));
         }
 
-        unwrap_envelope(&stdout)
+        let value = unwrap_envelope(&stdout)?;
+        Ok((value, stderr.into_owned()))
     }
 
     fn run_checked(
@@ -286,15 +378,11 @@ impl BdClient {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = if stderr.trim().is_empty() {
-                stdout.trim().to_owned()
-            } else {
-                stderr.trim().to_owned()
-            };
-            return Err(classify_command_error(
-                command_name.to_owned(),
+            return Err(extract_command_error(
+                command_name,
                 output.status.code(),
-                detail,
+                &stdout,
+                &stderr,
             ));
         }
 
@@ -373,13 +461,113 @@ fn enrich_envelope_error(
     }
 }
 
+/// Extract a typed [`BdError`] from a failed command's stdout/stderr.
+///
+/// Handles both `{ "ok": false, "error": ... }` envelopes and `bd 1.4.0`'s
+/// `{ "data": { "error": "...", "hint": "..." }, "schema_version": 1 }` stdout errors
+/// emitted by `remember`, `forget`, `kv set`, and `kv clear`.
+pub fn extract_command_error(
+    command_name: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> BdError {
+    match unwrap_envelope(stdout) {
+        Err(BdError::ParseError(_)) => {}
+        Err(err) => {
+            return enrich_envelope_error(command_name, exit_code, err, stderr);
+        }
+        Ok(value) => {
+            if let Some((message, hint)) = extract_data_error(&value) {
+                let message = if message.is_empty() {
+                    stderr.trim().to_owned()
+                } else {
+                    message
+                };
+                return classify_command_error_with_hint(
+                    command_name.to_owned(),
+                    exit_code,
+                    message,
+                    hint,
+                );
+            }
+        }
+    }
+
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    classify_command_error(command_name.to_owned(), exit_code, detail)
+}
+
+fn extract_data_error(value: &Value) -> Option<(String, Option<String>)> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let err_val = map.get("error")?;
+    let (message, nested_hint) = match err_val {
+        Value::String(s) => (s.trim().to_owned(), None),
+        Value::Object(err_obj) => {
+            let msg = err_obj
+                .get("message")
+                .or_else(|| err_obj.get("error"))
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let code = err_obj.get("code").and_then(Value::as_str).map(str::trim);
+            let formatted = match (code, msg) {
+                (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => format!("{c}: {m}"),
+                (_, Some(m)) if !m.is_empty() => m.to_owned(),
+                (Some(c), _) if !c.is_empty() => c.to_owned(),
+                _ => Value::Object(err_obj.clone()).to_string(),
+            };
+            let nested = err_obj
+                .get("hint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            (formatted, nested)
+        }
+        other => (other.to_string(), None),
+    };
+    let hint = map
+        .get("hint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(nested_hint);
+    Some((message, hint))
+}
+
 /// Classify a failed `bd` command error message into a typed [`BdError`].
 pub fn classify_command_error(command: String, exit_code: Option<i32>, stderr: String) -> BdError {
+    classify_command_error_with_hint(command, exit_code, stderr, None)
+}
+
+/// Classify a failed `bd` command error message and optional hint into a typed [`BdError`].
+pub fn classify_command_error_with_hint(
+    command: String,
+    exit_code: Option<i32>,
+    stderr: String,
+    hint: Option<String>,
+) -> BdError {
     if is_dolt_lock_message(&stderr) {
         BdError::DoltLocked(stderr)
     } else if is_schema_migration_message(&stderr) {
         BdError::SchemaMigrationRequired(stderr)
+    } else if command == "remember" && is_memory_budget_message(&stderr) {
+        BdError::MemoryBudgetExceeded {
+            message: stderr,
+            hint,
+        }
     } else {
+        let stderr = match hint {
+            Some(h) if !h.is_empty() && !stderr.contains(&h) => format!("{stderr} (hint: {h})"),
+            _ => stderr,
+        };
         BdError::CommandFailed {
             command,
             exit_code,
@@ -398,6 +586,14 @@ pub fn validate_bead_id(id: &str) -> Result<&str, BdError> {
         return Err(BdError::InvalidId(id.to_owned()));
     }
     Ok(id)
+}
+
+/// Validate a memory or KV key, allowing leading dashes and spaces while rejecting empty/NUL keys.
+pub fn validate_kv_key(key: &str) -> Result<&str, BdError> {
+    if key.is_empty() || key.contains('\0') {
+        return Err(BdError::InvalidId(key.to_owned()));
+    }
+    Ok(key)
 }
 
 /// Strip known relation prefixes (`blocks:`, `blocked-by:`, etc.) from dependency IDs.
@@ -691,6 +887,217 @@ fn extract_created_id(value: &Value) -> Result<String, BdError> {
         other => Err(BdError::ParseError(format!(
             "unexpected create response payload: {other}"
         ))),
+    }
+}
+
+fn json_value_to_string(value: Value) -> String {
+    match value {
+        Value::String(s) => s,
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn json_bool_like(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_explicit_not_found(value: &Value) -> bool {
+    value
+        .as_object()
+        .and_then(|map| map.get("found"))
+        .and_then(json_bool_like)
+        == Some(false)
+}
+
+fn is_config_missing_error(err: &BdError) -> bool {
+    match err {
+        BdError::CommandFailed { stderr, .. } => {
+            let lower = stderr.to_ascii_lowercase();
+            lower.contains("not found") || lower.contains("not set") || lower.contains("unset")
+        }
+        _ => false,
+    }
+}
+
+/// Partition `bd kv list --json` output into sorted memories (`memory.*` stripped) and raw KV entries.
+pub fn parse_knowledge_json(value: Value) -> Result<KnowledgeSnapshot, BdError> {
+    let mut memories = Vec::new();
+    let mut kv_entries = Vec::new();
+
+    match value {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (key, val) in map {
+                let value_str = json_value_to_string(val);
+                if let Some(mem_key) = key.strip_prefix("memory.") {
+                    memories.push(MemoryEntry {
+                        key: mem_key.to_owned(),
+                        value: value_str,
+                    });
+                } else {
+                    kv_entries.push(KvEntry {
+                        key,
+                        value: value_str,
+                    });
+                }
+            }
+        }
+        other => {
+            return Err(BdError::ParseError(format!(
+                "expected kv list object, got {other}"
+            )));
+        }
+    }
+
+    memories.sort_by(|a, b| a.key.cmp(&b.key));
+    kv_entries.sort_by(|a, b| a.key.cmp(&b.key));
+
+    Ok(KnowledgeSnapshot {
+        memories,
+        kv_entries,
+    })
+}
+
+/// Parse `bd memories --json` output into a sorted list of [`MemoryEntry`] records.
+pub fn parse_memories_json(value: Value) -> Result<Vec<MemoryEntry>, BdError> {
+    let mut memories = Vec::new();
+    match value {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (key, val) in map {
+                memories.push(MemoryEntry {
+                    key,
+                    value: json_value_to_string(val),
+                });
+            }
+        }
+        other => {
+            return Err(BdError::ParseError(format!(
+                "expected memories object, got {other}"
+            )));
+        }
+    }
+    memories.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(memories)
+}
+
+/// Parse `bd recall --json` success payload into an optional [`MemoryEntry`].
+pub fn parse_recall_json(value: Value) -> Result<Option<MemoryEntry>, BdError> {
+    let Value::Object(mut map) = value else {
+        return Err(BdError::ParseError(format!(
+            "expected recall object, got {value}"
+        )));
+    };
+    if map.get("found").and_then(json_bool_like) == Some(false) {
+        return Ok(None);
+    }
+    let key = map
+        .remove("key")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| BdError::ParseError("recall response missing 'key' field".to_owned()))?;
+    let value = map
+        .remove("value")
+        .map(json_value_to_string)
+        .unwrap_or_default();
+    Ok(Some(MemoryEntry { key, value }))
+}
+
+/// Parse `bd remember --json` response and capture any non-empty trimmed stderr warning.
+pub fn parse_remember_json(value: Value, stderr: &str) -> Result<RememberResult, BdError> {
+    let Value::Object(mut map) = value else {
+        return Err(BdError::ParseError(format!(
+            "expected remember object, got {value}"
+        )));
+    };
+    let action = match map.get("action").and_then(Value::as_str) {
+        Some("updated") => RememberAction::Updated,
+        Some("remembered") => RememberAction::Remembered,
+        Some(other) => {
+            return Err(BdError::ParseError(format!(
+                "unknown remember action: {other:?}"
+            )));
+        }
+        None => {
+            return Err(BdError::ParseError(
+                "remember response missing 'action' field".to_owned(),
+            ));
+        }
+    };
+    let key = map
+        .remove("key")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| BdError::ParseError("remember response missing 'key' field".to_owned()))?;
+    let value = map
+        .remove("value")
+        .map(json_value_to_string)
+        .unwrap_or_default();
+    let trimmed = stderr.trim();
+    let warning = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    };
+    Ok(RememberResult {
+        action,
+        entry: MemoryEntry { key, value },
+        warning,
+    })
+}
+
+/// Parse `bd forget --json` response across string (`"true"`/`"false"`) and boolean variants.
+pub fn parse_forget_outcome(value: &Value, exit_success: bool) -> Option<bool> {
+    let map = value.as_object()?;
+    if let Some(deleted) = map.get("deleted").and_then(json_bool_like)
+        && (deleted || exit_success)
+    {
+        return Some(deleted);
+    }
+    if let Some(found) = map.get("found").and_then(json_bool_like)
+        && !found
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Parse `bd config get --json` payload, treating empty or null values as `None`.
+pub fn parse_config_get_json(value: Value) -> Result<Option<String>, BdError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        }
+        Value::Object(mut map) => match map.remove("value") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                if s.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(s))
+                }
+            }
+            Some(other) => Ok(Some(other.to_string())),
+        },
+        other => Ok(Some(other.to_string())),
     }
 }
 
@@ -1009,6 +1416,81 @@ pub fn build_enable_events_journal_args(repo: &Path) -> Vec<OsString> {
     args.push(OsString::from("events-journal"));
     args.push(OsString::from("true"));
     args
+}
+
+pub fn build_kv_list_args(repo: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, true);
+    args.push(OsString::from("kv"));
+    args.push(OsString::from("list"));
+    args.push(OsString::from("--json"));
+    args
+}
+
+pub fn build_memories_args(repo: &Path) -> Vec<OsString> {
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, true);
+    args.push(OsString::from("memories"));
+    args.push(OsString::from("--json"));
+    args
+}
+
+pub fn build_recall_args(repo: &Path, key: &str) -> Result<Vec<OsString>, BdError> {
+    let key = validate_kv_key(key)?;
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, true);
+    args.push(OsString::from("recall"));
+    args.push(OsString::from("--json"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+    Ok(args)
+}
+
+pub fn build_remember_args(repo: &Path, input: &RememberInput) -> Result<Vec<OsString>, BdError> {
+    if input.content.trim().is_empty() {
+        return Err(BdError::CommandFailed {
+            command: "remember".to_owned(),
+            exit_code: None,
+            stderr: "memory content cannot be empty".to_owned(),
+        });
+    }
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, false);
+    args.push(OsString::from("remember"));
+    args.push(OsString::from("--json"));
+    if let Some(key) = &input.key {
+        let key = validate_kv_key(key)?;
+        push_flag(&mut args, "--key", key);
+    }
+    if input.force {
+        args.push(OsString::from("--force"));
+    }
+    args.push(OsString::from("--"));
+    args.push(OsString::from(&input.content));
+    Ok(args)
+}
+
+pub fn build_forget_args(repo: &Path, key: &str) -> Result<Vec<OsString>, BdError> {
+    let key = validate_kv_key(key)?;
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, false);
+    args.push(OsString::from("forget"));
+    args.push(OsString::from("--json"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+    Ok(args)
+}
+
+pub fn build_config_get_args(repo: &Path, key: &str) -> Result<Vec<OsString>, BdError> {
+    let key = validate_kv_key(key)?;
+    let mut args = Vec::new();
+    push_repo_prefix(&mut args, repo, true);
+    args.push(OsString::from("config"));
+    args.push(OsString::from("get"));
+    args.push(OsString::from("--json"));
+    args.push(OsString::from("--"));
+    args.push(OsString::from(key));
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -1352,5 +1834,309 @@ mod tests {
         assert_eq!(trunc.code, "events_journal_truncated");
         assert_eq!(trunc.floor, 100);
         assert!(trunc.to_string().contains("events_journal_truncated"));
+    }
+
+    #[test]
+    fn list_knowledge_partitions_sorts_and_preserves_nested_prefix() {
+        let payload = json!({
+            "schema_version": "custom-sv",
+            "memory.zeta": "last",
+            "alpha.raw": "first-kv",
+            "memory.memory.nested": "nested-val",
+            "memory.-dash-key": "dash-val",
+            "memory.alpha": "first",
+        });
+
+        let snap = parse_knowledge_json(payload).unwrap();
+        assert_eq!(
+            snap.memories,
+            vec![
+                MemoryEntry {
+                    key: "-dash-key".into(),
+                    value: "dash-val".into(),
+                },
+                MemoryEntry {
+                    key: "alpha".into(),
+                    value: "first".into(),
+                },
+                MemoryEntry {
+                    key: "memory.nested".into(),
+                    value: "nested-val".into(),
+                },
+                MemoryEntry {
+                    key: "zeta".into(),
+                    value: "last".into(),
+                },
+            ]
+        );
+        assert_eq!(snap.memories[1].corpus_bytes(), 10);
+        assert_eq!(
+            snap.kv_entries,
+            vec![
+                KvEntry {
+                    key: "alpha.raw".into(),
+                    value: "first-kv".into(),
+                },
+                KvEntry {
+                    key: "schema_version".into(),
+                    value: "custom-sv".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_command_error_handles_data_error_hint_and_budget_exceeded() {
+        let budget_stdout = r#"{
+            "data": {
+                "error": "bd remember: memory corpus would be 336 chars, budget is 200 (168%) — refused; use --force to override",
+                "hint": "raise memories.budget-chars, forget a memory, or pass --force"
+            },
+            "schema_version": 1
+        }"#;
+        let err = extract_command_error("remember", Some(1), budget_stdout, "");
+        assert_eq!(
+            err,
+            BdError::MemoryBudgetExceeded {
+                message: "bd remember: memory corpus would be 336 chars, budget is 200 (168%) — refused; use --force to override".into(),
+                hint: Some("raise memories.budget-chars, forget a memory, or pass --force".into()),
+            }
+        );
+        assert!(!err.is_transient_dolt_lock());
+        assert!(err.to_string().contains("raise memories.budget-chars"));
+
+        let single_word_stdout = r#"{
+            "data": {
+                "error": "no memory named \"solo\" to recall"
+            },
+            "schema_version": 1
+        }"#;
+        let err2 = extract_command_error("remember", Some(1), single_word_stdout, "");
+        assert_eq!(
+            err2,
+            BdError::CommandFailed {
+                command: "remember".into(),
+                exit_code: Some(1),
+                stderr: "no memory named \"solo\" to recall".into(),
+            }
+        );
+
+        let generic_hint_stdout = r#"{
+            "data": {
+                "error": "invalid key",
+                "hint": "pass --key"
+            },
+            "schema_version": 1
+        }"#;
+        let err3 = extract_command_error("kv set", Some(1), generic_hint_stdout, "");
+        assert_eq!(
+            err3,
+            BdError::CommandFailed {
+                command: "kv set".into(),
+                exit_code: Some(1),
+                stderr: "invalid key (hint: pass --key)".into(),
+            }
+        );
+
+        let budget_keyword = extract_command_error(
+            "remember",
+            Some(1),
+            r#"{"data":{"error":"exceeds memory budget"},"schema_version":1}"#,
+            "",
+        );
+        assert!(matches!(
+            budget_keyword,
+            BdError::MemoryBudgetExceeded { hint: None, .. }
+        ));
+
+        // Non-budget errors containing the word "budget" must NOT be misclassified.
+        let missing_config = extract_command_error(
+            "config get",
+            Some(1),
+            r#"{"data":{"error":"config key memories.budget-chars not found"},"schema_version":1}"#,
+            "",
+        );
+        assert!(matches!(missing_config, BdError::CommandFailed { .. }));
+
+        let missing_config_memory_budget = extract_command_error(
+            "config get",
+            Some(1),
+            r#"{"data":{"error":"memory budget key missing"},"schema_version":1}"#,
+            "",
+        );
+        assert!(matches!(
+            missing_config_memory_budget,
+            BdError::CommandFailed { .. }
+        ));
+
+        let recall_budget = extract_command_error(
+            "recall",
+            Some(1),
+            r#"{"data":{"error":"no memory named \"budget\" to recall"},"schema_version":1}"#,
+            "",
+        );
+        assert!(matches!(recall_budget, BdError::CommandFailed { .. }));
+
+        let remember_solo_budget = extract_command_error(
+            "remember",
+            Some(1),
+            r#"{"data":{"error":"no memory named \"budget\" to recall"},"schema_version":1}"#,
+            "",
+        );
+        assert!(matches!(
+            remember_solo_budget,
+            BdError::CommandFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn forget_recall_remember_and_config_get_parsers() {
+        assert_eq!(
+            parse_forget_outcome(&json!({"deleted": "true", "key": "k"}), true),
+            Some(true)
+        );
+        assert_eq!(
+            parse_forget_outcome(&json!({"deleted": true, "key": "k"}), true),
+            Some(true)
+        );
+        assert_eq!(
+            parse_forget_outcome(&json!({"found": "false", "key": "k"}), false),
+            Some(false)
+        );
+        assert_eq!(
+            parse_forget_outcome(&json!({"found": false, "key": "k"}), false),
+            Some(false)
+        );
+        assert_eq!(
+            parse_forget_outcome(&json!({"error": "locked"}), false),
+            None
+        );
+
+        assert_eq!(
+            parse_recall_json(json!({"found": true, "key": "k", "value": "v"})).unwrap(),
+            Some(MemoryEntry {
+                key: "k".into(),
+                value: "v".into(),
+            })
+        );
+        assert_eq!(
+            parse_recall_json(json!({"found": false, "key": "k", "value": ""})).unwrap(),
+            None
+        );
+
+        let res = parse_remember_json(
+            json!({"action": "updated", "key": "k", "value": "new val"}),
+            "  warning line\n",
+        )
+        .unwrap();
+        assert_eq!(res.action, RememberAction::Updated);
+        assert_eq!(res.entry.key, "k");
+        assert_eq!(res.warning.as_deref(), Some("warning line"));
+
+        assert_eq!(
+            parse_config_get_json(json!({"key": "memories.budget-chars", "value": ""})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_config_get_json(json!({"key": "memories.budget-chars", "value": "500"})).unwrap(),
+            Some("500".into())
+        );
+    }
+
+    #[test]
+    fn knowledge_argv_builders_enforce_positional_safety() {
+        let repo = Path::new("/tmp/repo");
+
+        assert_eq!(
+            as_strings(build_kv_list_args(repo)),
+            vec!["-C", "/tmp/repo", "--readonly", "kv", "list", "--json"]
+        );
+        assert_eq!(
+            as_strings(build_memories_args(repo)),
+            vec!["-C", "/tmp/repo", "--readonly", "memories", "--json"]
+        );
+        assert_eq!(
+            as_strings(build_recall_args(repo, "-dash key").unwrap()),
+            vec![
+                "-C",
+                "/tmp/repo",
+                "--readonly",
+                "recall",
+                "--json",
+                "--",
+                "-dash key",
+            ]
+        );
+        assert_eq!(
+            as_strings(
+                build_remember_args(
+                    repo,
+                    &RememberInput {
+                        key: Some("--dash key".into()),
+                        content: "--leading-dash content".into(),
+                        force: true,
+                    },
+                )
+                .unwrap()
+            ),
+            vec![
+                "-C",
+                "/tmp/repo",
+                "remember",
+                "--json",
+                "--key=--dash key",
+                "--force",
+                "--",
+                "--leading-dash content",
+            ]
+        );
+        assert_eq!(
+            as_strings(build_forget_args(repo, "--forget me").unwrap()),
+            vec!["-C", "/tmp/repo", "forget", "--json", "--", "--forget me",]
+        );
+        assert_eq!(
+            as_strings(build_config_get_args(repo, "memories.budget-chars").unwrap()),
+            vec![
+                "-C",
+                "/tmp/repo",
+                "--readonly",
+                "config",
+                "get",
+                "--json",
+                "--",
+                "memories.budget-chars",
+            ]
+        );
+
+        assert!(matches!(
+            build_forget_args(repo, ""),
+            Err(BdError::InvalidId(_))
+        ));
+        assert!(matches!(
+            build_forget_args(repo, "bad\0key"),
+            Err(BdError::InvalidId(_))
+        ));
+        assert!(matches!(
+            build_remember_args(
+                repo,
+                &RememberInput {
+                    key: Some("".into()),
+                    content: "valid content".into(),
+                    force: false,
+                }
+            ),
+            Err(BdError::InvalidId(_))
+        ));
+        assert!(matches!(
+            build_remember_args(
+                repo,
+                &RememberInput {
+                    key: None,
+                    content: "   \n\t ".into(),
+                    force: false,
+                }
+            ),
+            Err(BdError::CommandFailed { .. })
+        ));
     }
 }

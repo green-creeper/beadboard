@@ -27,6 +27,81 @@ impl fmt::Display for BeadKey {
     }
 }
 
+/// Cross-project stable identity for a persistent memory entry.
+#[derive(Hash, Eq, PartialEq, Ord, PartialOrd, Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryKey {
+    pub project_id: String,
+    pub key: String,
+}
+
+impl MemoryKey {
+    pub fn new(project_id: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            project_id: project_id.into(),
+            key: key.into(),
+        }
+    }
+}
+
+impl fmt::Display for MemoryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.project_id, self.key)
+    }
+}
+
+/// Persistent memory entry stored under the reserved `memory.` prefix in Beads KV.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub key: String,
+    pub value: String,
+}
+
+impl MemoryEntry {
+    /// Combined byte length of `key` and `value` matching `bd` memory budget accounting.
+    pub fn corpus_bytes(&self) -> usize {
+        self.key.len() + self.value.len()
+    }
+}
+
+/// Non-memory key/value entry from the Beads KV store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvEntry {
+    pub key: String,
+    pub value: String,
+}
+
+/// Combined snapshot of persistent memories and raw KV entries, both sorted by `key`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSnapshot {
+    pub memories: Vec<MemoryEntry>,
+    pub kv_entries: Vec<KvEntry>,
+}
+
+/// Input payload for writing or updating a persistent memory via `bd remember`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RememberInput {
+    pub key: Option<String>,
+    pub content: String,
+    pub force: bool,
+}
+
+/// Action reported by `bd remember`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RememberAction {
+    Remembered,
+    Updated,
+}
+
+/// Outcome of a successful `bd remember` call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberResult {
+    pub action: RememberAction,
+    pub entry: MemoryEntry,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
 /// Deserialize JSON `null` as `T::default()` (Go nil slices serialize as `null`).
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -721,6 +796,10 @@ pub enum BdError {
     InvalidId(String),
     DoltLocked(String),
     SchemaMigrationRequired(String),
+    MemoryBudgetExceeded {
+        message: String,
+        hint: Option<String>,
+    },
     ParseError(String),
     Io(String),
 }
@@ -775,6 +854,15 @@ pub(crate) fn is_schema_migration_message(message: &str) -> bool {
     PATTERNS.iter().any(|pattern| lower.contains(pattern))
 }
 
+pub(crate) fn is_memory_budget_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("use --force to override")
+        || lower.contains("memory budget")
+        || lower.contains("budget is ")
+        || lower.contains("exceeds memory budget")
+        || (lower.contains("corpus would be") && lower.contains("budget"))
+}
+
 impl fmt::Display for BdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -791,6 +879,12 @@ impl fmt::Display for BdError {
             Self::SchemaMigrationRequired(msg) => {
                 write!(f, "beads schema migration required: {msg}")
             }
+            Self::MemoryBudgetExceeded { message, hint } => match hint {
+                Some(h) if !h.is_empty() => {
+                    write!(f, "memory budget exceeded: {message} (hint: {h})")
+                }
+                _ => write!(f, "memory budget exceeded: {message}"),
+            },
             Self::ParseError(msg) => write!(f, "failed to parse bd JSON output: {msg}"),
             Self::Io(msg) => write!(f, "I/O error invoking bd: {msg}"),
         }

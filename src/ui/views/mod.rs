@@ -1,9 +1,10 @@
-//! Primary workspace views (`Tree`, `Board`, `Focus`, `Graph`, `Epics`).
+//! Primary workspace views (`Tree`, `Board`, `Focus`, `Graph`, `Epics`, `Knowledge`).
 
 pub mod board_view;
 pub mod epics_insights_view;
 pub mod focus_view;
 pub mod graph_view;
+pub mod knowledge_view;
 pub mod tree_view;
 
 use gpui_kit::{Context, IntoElement};
@@ -25,6 +26,9 @@ pub fn render_active_view(
         ActiveView::Graph => graph_view::render_graph_view(app, palette, cx).into_any_element(),
         ActiveView::Epics => {
             epics_insights_view::render_epics_insights_view(app, palette, cx).into_any_element()
+        }
+        ActiveView::Knowledge => {
+            knowledge_view::render_knowledge_view(app, palette, cx).into_any_element()
         }
     }
 }

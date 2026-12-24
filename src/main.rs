@@ -3,8 +3,11 @@ use beadboard::config::{AppConfig, ThemeMode};
 use beadboard::ui::app_shell::BeadboardApp;
 use beadboard::ui::theme::apply_theme_mode;
 use gpui_kit::{
-    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, TaskExt as _, TitlebarOptions,
+    WindowBounds, WindowOptions, px, size,
 };
+
+gpui_kit::actions!(beadboard_app, [Quit]);
 
 fn main() {
     tracing_subscriber::fmt::init();
@@ -14,6 +17,15 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu {
+                name: "Beadboard".into(),
+                items: vec![MenuItem::action("Quit Beadboard", Quit)],
+                disabled: false,
+            }]);
+            cx.activate(true);
 
             let theme_mode = AppConfig::load()
                 .map(|cfg| cfg.theme_mode)

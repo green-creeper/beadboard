@@ -17,11 +17,12 @@ gpui_kit::actions!(
         ViewFocus,
         ViewGraph,
         ViewEpics,
+        ViewKnowledge,
         Escape,
     ]
 );
 
-/// Primary workspace views selectable via `1`–`5` or the top segmented switcher.
+/// Primary workspace views selectable via `1`–`6` or the top segmented switcher.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActiveView {
     #[default]
@@ -30,15 +31,17 @@ pub enum ActiveView {
     Focus,
     Graph,
     Epics,
+    Knowledge,
 }
 
 impl ActiveView {
-    pub const ALL: [ActiveView; 5] = [
+    pub const ALL: [ActiveView; 6] = [
         Self::Tree,
         Self::Board,
         Self::Focus,
         Self::Graph,
         Self::Epics,
+        Self::Knowledge,
     ];
 
     /// Short display label shown in the top segmented view switcher.
@@ -49,10 +52,11 @@ impl ActiveView {
             Self::Focus => "Focus",
             Self::Graph => "Graph",
             Self::Epics => "Epics",
+            Self::Knowledge => "Knowledge",
         }
     }
 
-    /// Keyboard shortcut digit (`"1"`–`"5"`).
+    /// Keyboard shortcut digit (`"1"`–`"6"`).
     pub fn shortcut_digit(self) -> &'static str {
         match self {
             Self::Tree => "1",
@@ -60,10 +64,11 @@ impl ActiveView {
             Self::Focus => "3",
             Self::Graph => "4",
             Self::Epics => "5",
+            Self::Knowledge => "6",
         }
     }
 
-    /// Parse a single digit key (`"1"`–`"5"`) into its corresponding view.
+    /// Parse a single digit key (`"1"`–`"6"`) into its corresponding view.
     pub fn from_shortcut_key(key: &str) -> Option<Self> {
         match key {
             "1" => Some(Self::Tree),
@@ -71,6 +76,7 @@ impl ActiveView {
             "3" => Some(Self::Focus),
             "4" => Some(Self::Graph),
             "5" => Some(Self::Epics),
+            "6" => Some(Self::Knowledge),
             _ => None,
         }
     }
@@ -84,6 +90,7 @@ impl From<DefaultView> for ActiveView {
             DefaultView::Focus => Self::Focus,
             DefaultView::Graph => Self::Graph,
             DefaultView::Epics => Self::Epics,
+            DefaultView::Knowledge => Self::Knowledge,
         }
     }
 }
@@ -96,6 +103,7 @@ impl From<ActiveView> for DefaultView {
             ActiveView::Focus => Self::Focus,
             ActiveView::Graph => Self::Graph,
             ActiveView::Epics => Self::Epics,
+            ActiveView::Knowledge => Self::Knowledge,
         }
     }
 }
@@ -126,6 +134,7 @@ pub struct ToastMessage {
     pub level: ToastLevel,
     pub message: String,
     pub retry_action: Option<String>,
+    pub undo_forget: bool,
 }
 
 /// Back/Forward navigation trail for the right Detail Inspector (`⌘[` / `⌘]`).
@@ -211,6 +220,7 @@ pub enum KeyCommand {
     SwitchView(ActiveView),
     FocusSearch,
     CreateIssue,
+    EditMemory,
     MoveSelectionNext,
     MoveSelectionPrev,
     CollapseOrParent,
@@ -263,6 +273,7 @@ pub fn classify_key_command(
     match lower.as_str() {
         "/" => Some(KeyCommand::FocusSearch),
         "n" => Some(KeyCommand::CreateIssue),
+        "e" if active_pane == ActivePane::MainView => Some(KeyCommand::EditMemory),
         "?" => Some(KeyCommand::OpenShortcutHelp),
         "j" | "down" | "arrowdown" if active_pane == ActivePane::MainView => {
             Some(KeyCommand::MoveSelectionNext)
@@ -338,7 +349,7 @@ mod tests {
 
     #[test]
     fn active_view_labels_digits_and_default_view_round_trip() {
-        assert_eq!(ActiveView::ALL.len(), 5);
+        assert_eq!(ActiveView::ALL.len(), 6);
         for (idx, view) in ActiveView::ALL.iter().copied().enumerate() {
             let expected_digit = (idx + 1).to_string();
             assert_eq!(view.shortcut_digit(), expected_digit);
@@ -349,7 +360,7 @@ mod tests {
             assert_eq!(ActiveView::from(default_view), view);
         }
         assert_eq!(ActiveView::from_shortcut_key("0"), None);
-        assert_eq!(ActiveView::from_shortcut_key("6"), None);
+        assert_eq!(ActiveView::from_shortcut_key("7"), None);
     }
 
     #[test]
@@ -465,7 +476,7 @@ mod tests {
     #[test]
     fn single_key_shortcuts_are_gated_when_text_input_focused() {
         for single_key in [
-            "1", "2", "3", "4", "5", "j", "k", "n", "/", "?", " ", "enter",
+            "1", "2", "3", "4", "5", "6", "j", "k", "n", "e", "/", "?", " ", "enter",
         ] {
             assert_eq!(
                 classify_key_command(single_key, false, ActivePane::MainView, true),
@@ -489,6 +500,10 @@ mod tests {
             Some(KeyCommand::SwitchView(ActiveView::Epics))
         );
         assert_eq!(
+            classify_key_command("6", false, ActivePane::MainView, false),
+            Some(KeyCommand::SwitchView(ActiveView::Knowledge))
+        );
+        assert_eq!(
             classify_key_command("j", false, ActivePane::MainView, false),
             Some(KeyCommand::MoveSelectionNext)
         );
@@ -499,6 +514,14 @@ mod tests {
         assert_eq!(
             classify_key_command("n", false, ActivePane::MainView, false),
             Some(KeyCommand::CreateIssue)
+        );
+        assert_eq!(
+            classify_key_command("e", false, ActivePane::MainView, false),
+            Some(KeyCommand::EditMemory)
+        );
+        assert_eq!(
+            classify_key_command("e", false, ActivePane::DetailInspector, false),
+            None
         );
         assert_eq!(
             classify_key_command("/", false, ActivePane::MainView, false),

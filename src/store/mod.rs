@@ -1,14 +1,18 @@
 //! In-memory multi-project store, graph index, filters, and layout engine.
 
 pub mod graph;
+pub mod knowledge;
 pub mod layout;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 
 use crate::beads::client::normalize_dep_id;
-use crate::beads::types::{Bead, BeadKey, JournalEvent, RawDep, StatusCategory, StatusDef};
+use crate::beads::types::{
+    Bead, BeadKey, JournalEvent, KnowledgeSnapshot, KvEntry, MemoryEntry, MemoryKey, RawDep,
+    StatusCategory, StatusDef,
+};
 use crate::beads::watcher::RepoHealth;
 use crate::config::ProjectConfig;
 
@@ -27,6 +31,11 @@ pub struct ProjectSnapshot {
     pub types: Vec<String>,
     pub last_loaded_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub memories: BTreeMap<String, MemoryEntry>,
+    pub kv_entries: BTreeMap<String, KvEntry>,
+    pub memory_budget_chars: Option<usize>,
+    pub memories_synced_at: Option<DateTime<Utc>>,
+    pub memories_error: Option<String>,
 }
 
 /// Aggregated status counts for sidebar badges and top filter summaries.
@@ -93,12 +102,16 @@ impl UnifiedStore {
         loaded_at: DateTime<Utc>,
     ) {
         let project_id = config.id.clone();
-        let existing_health = self
-            .projects
-            .get(&project_id)
+        let existing = self.projects.get(&project_id);
+        let existing_health = existing
             .map(|p| p.health.clone())
             .or_else(|| self.pending_health.remove(&project_id))
             .unwrap_or(RepoHealth::Polling { reason: None });
+        let memories = existing.map(|p| p.memories.clone()).unwrap_or_default();
+        let kv_entries = existing.map(|p| p.kv_entries.clone()).unwrap_or_default();
+        let memory_budget_chars = existing.and_then(|p| p.memory_budget_chars);
+        let memories_synced_at = existing.and_then(|p| p.memories_synced_at);
+        let memories_error = existing.and_then(|p| p.memories_error.clone());
         let last_error = match &existing_health {
             RepoHealth::Error(msg) => Some(msg.clone()),
             _ => None,
@@ -123,10 +136,132 @@ impl UnifiedStore {
                 types,
                 last_loaded_at: Some(loaded_at),
                 last_error,
+                memories,
+                kv_entries,
+                memory_budget_chars,
+                memories_synced_at,
+                memories_error,
             },
         );
 
         self.rebuild_index(loaded_at);
+    }
+
+    /// Replace a project's cached memories and KV entries without rebuilding the issue graph index.
+    pub fn upsert_project_memories(
+        &mut self,
+        project_id: &str,
+        snapshot: KnowledgeSnapshot,
+        budget_chars: Option<usize>,
+        synced_at: DateTime<Utc>,
+    ) {
+        let Some(project) = self.projects.get_mut(project_id) else {
+            return;
+        };
+        project.memories = snapshot
+            .memories
+            .into_iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        project.kv_entries = snapshot
+            .kv_entries
+            .into_iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        project.memory_budget_chars = budget_chars;
+        project.memories_synced_at = Some(synced_at);
+        project.memories_error = None;
+    }
+
+    /// Record or clear the most recent memories sync error while preserving cached entries.
+    pub fn set_project_memories_error(&mut self, project_id: &str, err: Option<String>) {
+        if let Some(project) = self.projects.get_mut(project_id) {
+            project.memories_error = err;
+        }
+    }
+
+    /// Insert or update a single cached memory entry without rebuilding the issue graph index.
+    pub fn upsert_memory(&mut self, project_id: &str, entry: MemoryEntry) {
+        if let Some(project) = self.projects.get_mut(project_id) {
+            project.memories.insert(entry.key.clone(), entry);
+        }
+    }
+
+    /// Remove a single cached memory entry by key without rebuilding the issue graph index.
+    pub fn remove_memory(&mut self, project_id: &str, key: &str) -> bool {
+        self.projects
+            .get_mut(project_id)
+            .is_some_and(|project| project.memories.remove(key).is_some())
+    }
+
+    /// Look up a cached memory entry across all loaded projects.
+    pub fn get_memory(&self, key: &MemoryKey) -> Option<&MemoryEntry> {
+        self.projects
+            .get(&key.project_id)
+            .and_then(|project| project.memories.get(&key.key))
+    }
+
+    /// Count cached memories for a single project.
+    pub fn memory_count(&self, project_id: &str) -> usize {
+        self.projects
+            .get(project_id)
+            .map(|project| project.memories.len())
+            .unwrap_or(0)
+    }
+
+    /// Count cached memories across all loaded projects.
+    pub fn total_memory_count(&self) -> usize {
+        self.projects
+            .values()
+            .map(|project| project.memories.len())
+            .sum()
+    }
+
+    /// Count cached non-memory KV entries for a single project.
+    pub fn kv_count(&self, project_id: &str) -> usize {
+        self.projects
+            .get(project_id)
+            .map(|project| project.kv_entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Count cached non-memory KV entries across all loaded projects.
+    pub fn total_kv_count(&self) -> usize {
+        self.projects
+            .values()
+            .map(|project| project.kv_entries.len())
+            .sum()
+    }
+
+    /// Sum `key.len() + value.len()` across all cached memories in a project.
+    pub fn project_corpus_bytes(&self, project_id: &str) -> usize {
+        self.projects
+            .get(project_id)
+            .map(|project| {
+                project
+                    .memories
+                    .values()
+                    .map(MemoryEntry::corpus_bytes)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` if a project's memories have never synced or are older than `max_age`.
+    pub fn is_memories_stale(
+        &self,
+        project_id: &str,
+        now: DateTime<Utc>,
+        max_age: Duration,
+    ) -> bool {
+        let Some(synced_at) = self
+            .projects
+            .get(project_id)
+            .and_then(|project| project.memories_synced_at)
+        else {
+            return true;
+        };
+        now.signed_duration_since(synced_at) > max_age
     }
 
     /// Update the live/polling/error health state for a project.
@@ -1262,5 +1397,92 @@ mod tests {
             now,
         );
         assert_eq!(store.project("p-poll").map(|p| &p.health), Some(&polling));
+    }
+
+    #[test]
+    fn knowledge_cache_mutations_counts_staleness_and_preservation_across_bead_reload() {
+        let mut store = UnifiedStore::new();
+        let t0 = Utc::now();
+        let cfg = make_project("p1", "Repo One", ProjectColor::Indigo);
+
+        assert!(store.is_memories_stale("p1", t0, Duration::seconds(15)));
+
+        store.upsert_project_snapshot(cfg.clone(), vec![], vec![], vec![], t0);
+        assert!(store.is_memories_stale("p1", t0, Duration::seconds(15)));
+
+        store.upsert_project_memories(
+            "p1",
+            KnowledgeSnapshot {
+                memories: vec![
+                    MemoryEntry {
+                        key: "arch.dolt".into(),
+                        value: "Use RepoActor".into(),
+                    },
+                    MemoryEntry {
+                        key: "cli.env".into(),
+                        value: "BD_JSON_ENVELOPE=1".into(),
+                    },
+                ],
+                kv_entries: vec![KvEntry {
+                    key: "schema_version".into(),
+                    value: "1".into(),
+                }],
+            },
+            Some(1024),
+            t0,
+        );
+
+        assert_eq!(store.memory_count("p1"), 2);
+        assert_eq!(store.total_memory_count(), 2);
+        assert_eq!(store.kv_count("p1"), 1);
+        assert_eq!(store.total_kv_count(), 1);
+        assert_eq!(
+            store.project_corpus_bytes("p1"),
+            "arch.dolt".len()
+                + "Use RepoActor".len()
+                + "cli.env".len()
+                + "BD_JSON_ENVELOPE=1".len()
+        );
+        assert!(!store.is_memories_stale("p1", t0 + Duration::seconds(15), Duration::seconds(15)));
+        assert!(store.is_memories_stale("p1", t0 + Duration::seconds(16), Duration::seconds(15)));
+
+        // Bead-only snapshot reload preserves memories, KV entries, budget, and synced_at.
+        store.set_project_memories_error("p1", Some("transient error".into()));
+        store.upsert_project_snapshot(
+            cfg,
+            vec![make_bead("b-1", "Task", "open", 2, "2026-01-01T10:00:00Z")],
+            vec![],
+            vec![],
+            t0 + Duration::seconds(30),
+        );
+        let snap = store.project("p1").unwrap();
+        assert_eq!(snap.memories.len(), 2);
+        assert_eq!(snap.kv_entries.len(), 1);
+        assert_eq!(snap.memory_budget_chars, Some(1024));
+        assert_eq!(snap.memories_synced_at, Some(t0));
+        assert_eq!(snap.memories_error.as_deref(), Some("transient error"));
+
+        // Incremental upsert, lookup, and removal.
+        let new_entry = MemoryEntry {
+            key: "ui.focus".into(),
+            value: "Keep Root FocusHandle".into(),
+        };
+        store.upsert_memory("p1", new_entry.clone());
+        assert_eq!(
+            store.get_memory(&MemoryKey::new("p1", "ui.focus")),
+            Some(&new_entry)
+        );
+        assert_eq!(store.memory_count("p1"), 3);
+
+        assert!(store.remove_memory("p1", "cli.env"));
+        assert!(!store.remove_memory("p1", "does.not.exist"));
+        assert_eq!(store.memory_count("p1"), 2);
+        assert!(store.get_memory(&MemoryKey::new("p1", "cli.env")).is_none());
+
+        // Successful memories upsert clears memories_error.
+        store.upsert_project_memories("p1", KnowledgeSnapshot::default(), None, t0);
+        assert_eq!(store.project("p1").unwrap().memories_error, None);
+        assert_eq!(store.memory_count("p1"), 0);
+        assert_eq!(store.kv_count("p1"), 0);
     }
 }

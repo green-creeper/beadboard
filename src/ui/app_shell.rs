@@ -17,12 +17,13 @@ use gpui_kit::{
 };
 
 use crate::beads::actor::{RepoActorPool, RetryPolicy};
-use crate::beads::types::{BeadDetail, BeadKey, StatusCategory};
+use crate::beads::types::{BdError, BeadDetail, BeadKey, MemoryKey, RememberInput, StatusCategory};
 use crate::beads::watcher::{EventsWatcher, RepoHealth, WatcherConfig, WatcherEvent};
 use crate::config::{
     AppConfig, BdPreflight, DEFAULT_SCAN_MAX_DEPTH, ProjectConfig, ThemeMode, check_bd_preflight,
     check_bd_preflight_async, discover_beads_repos_async, infer_repo_prefix,
 };
+use crate::store::knowledge::{filter_and_group_memories, filter_kv_entries};
 use crate::store::{
     OriginFilter, ProjectScope, QueryFilter, SortOrder, StatusFilter, UnifiedStore,
 };
@@ -45,6 +46,11 @@ use crate::ui::views::board_view::BoardViewState;
 use crate::ui::views::epics_insights_view::EpicsInsightsState;
 use crate::ui::views::focus_view::FocusViewState;
 use crate::ui::views::graph_view::GraphViewState;
+use crate::ui::views::knowledge_view::{
+    self, KnowledgeTab, KnowledgeViewState, MemoryEditorMode, MemoryEditorState,
+    PendingEditorAction, adjacent_memory_key, can_save_memory, memory_list_child_index,
+    move_selection_index, resolve_remember_target_project, visible_memory_rows,
+};
 use crate::ui::views::render_active_view;
 use crate::ui::views::tree_view::{
     TreeCollapseAction, TreeExpandAction, tree_collapse_or_parent, tree_expand_or_child,
@@ -59,7 +65,7 @@ const INSPECTOR_DEFAULT_WIDTH: f32 = 380.0;
 const INSPECTOR_MIN_WIDTH: f32 = 280.0;
 const INSPECTOR_MAX_WIDTH: f32 = 600.0;
 pub(crate) const CHROME_ROW_1_HEIGHT: f32 = 44.0;
-const CHROME_ROW_2_HEIGHT: f32 = 38.0;
+pub(crate) const CHROME_ROW_2_HEIGHT: f32 = 38.0;
 const MAX_TOASTS: usize = 4;
 
 /// Which Row 2 filter dropdown popover is currently open.
@@ -95,6 +101,7 @@ pub struct BeadboardApp {
     pub open_filter_popover: Option<FilterPopoverKind>,
     pub detail_cache: HashMap<BeadKey, BeadDetail>,
     pub detail_loading: HashSet<BeadKey>,
+    pub memories_loading: HashSet<String>,
     pub comment_input: Entity<TextareaState>,
     pub comment_submitting: bool,
     pub detail_find_open: bool,
@@ -109,11 +116,13 @@ pub struct BeadboardApp {
     pub command_palette: Option<CommandPaletteState>,
     pub shortcut_help_open: bool,
     pub search_input: Entity<InputState>,
+    pub knowledge_search_input: Entity<InputState>,
     pub dismissed_polling_banners: HashSet<String>,
     pub board_state: BoardViewState,
     pub focus_state: FocusViewState,
     pub graph_state: GraphViewState,
     pub epics_state: EpicsInsightsState,
+    pub knowledge_state: KnowledgeViewState,
     pub focus_handle: FocusHandle,
 
     next_toast_id: u64,
@@ -271,6 +280,32 @@ impl BeadboardApp {
             },
         );
 
+        let knowledge_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search keys & values… (/)"));
+        let knowledge_search_sub = cx.subscribe_in(
+            &knowledge_search_input,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.knowledge_state.search_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.text_input_focused = true;
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.sync_text_input_focused(window, cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.focus_handle.focus(window, cx);
+                    this.sync_text_input_focused(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
         let mut app = Self {
             config,
             store: UnifiedStore::new(),
@@ -294,6 +329,7 @@ impl BeadboardApp {
             open_filter_popover: None,
             detail_cache: HashMap::new(),
             detail_loading: HashSet::new(),
+            memories_loading: HashSet::new(),
             comment_input,
             comment_submitting: false,
             detail_find_open: false,
@@ -308,11 +344,13 @@ impl BeadboardApp {
             command_palette: None,
             shortcut_help_open: false,
             search_input,
+            knowledge_search_input,
             dismissed_polling_banners: HashSet::new(),
             board_state: BoardViewState::default(),
             focus_state: FocusViewState::default(),
             graph_state: GraphViewState::default(),
             epics_state: EpicsInsightsState::default(),
+            knowledge_state: KnowledgeViewState::default(),
             focus_handle,
             next_toast_id: 1,
             detail_request_seq: 0,
@@ -320,7 +358,13 @@ impl BeadboardApp {
             loading_projects: HashSet::new(),
             has_open_popover: false,
             _watcher_pump_task: None,
-            _search_subscriptions: vec![search_sub, comment_sub, detail_find_sub, dep_link_sub],
+            _search_subscriptions: vec![
+                search_sub,
+                comment_sub,
+                detail_find_sub,
+                dep_link_sub,
+                knowledge_search_sub,
+            ],
         };
 
         match &app.bd_preflight {
@@ -409,6 +453,11 @@ impl BeadboardApp {
         self.loading_projects.contains(project_id)
     }
 
+    /// Returns `true` when `project_id` has an in-flight knowledge/memories sync.
+    pub fn is_project_memories_loading(&self, project_id: &str) -> bool {
+        self.memories_loading.contains(project_id)
+    }
+
     /// Return the active single-project configuration, if scoped to one repository.
     pub fn active_project_config(&self) -> Option<&ProjectConfig> {
         match &self.project_scope {
@@ -425,6 +474,10 @@ impl BeadboardApp {
         self.project_scope = scope.clone();
         self.filter.project_scope = scope;
         self.multi_selected.clear();
+        self.knowledge_state.pending_forget = None;
+        if self.active_view == ActiveView::Knowledge {
+            self.refresh_stale_memories_for_scope(15, cx);
+        }
         cx.notify();
     }
 
@@ -689,12 +742,17 @@ impl BeadboardApp {
         cx.notify();
     }
 
-    /// Switch the active center workspace view (`1`–`5`).
+    /// Switch the active center workspace view (`1`–`6`).
     pub fn set_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         if self.active_view == view {
             return;
         }
         self.active_view = view;
+        self.knowledge_state.pending_forget = None;
+        if view == ActiveView::Knowledge {
+            self.open_filter_popover = None;
+            self.refresh_stale_memories_for_scope(15, cx);
+        }
         cx.notify();
     }
 
@@ -719,11 +777,16 @@ impl BeadboardApp {
     /// Recompute `text_input_focused` from all active `Input` / `Textarea` entities and modal state.
     pub fn sync_text_input_focused(&mut self, window: &Window, cx: &App) -> bool {
         let search_focused = self.search_input.focus_handle(cx).is_focused(window);
+        let knowledge_search_focused = self
+            .knowledge_search_input
+            .focus_handle(cx)
+            .is_focused(window);
         let comment_focused = self.comment_input.focus_handle(cx).is_focused(window);
         let find_focused =
             self.detail_find_open && self.detail_find_input.focus_handle(cx).is_focused(window);
         let dep_link_focused =
             self.dep_link_open && self.dep_link_input.focus_handle(cx).is_focused(window);
+        let knowledge_editor_focused = self.knowledge_state.has_focused_input(window, cx);
         let modal_input_focused = self
             .create_edit_modal
             .as_ref()
@@ -733,9 +796,11 @@ impl BeadboardApp {
                 .as_ref()
                 .is_some_and(|p| p.has_focused_input(window, cx));
         let focused = search_focused
+            || knowledge_search_focused
             || comment_focused
             || find_focused
             || dep_link_focused
+            || knowledge_editor_focused
             || modal_input_focused
             || self.active_pane == ActivePane::Modal;
         self.text_input_focused = focused;
@@ -1148,7 +1213,9 @@ impl BeadboardApp {
             self.active_pane = ActivePane::MainView;
         }
         let opens_modal = matches!(kind, PaletteItemKind::Action(PaletteAction::CreateIssue));
-        if !opens_modal {
+        let focuses_knowledge_editor =
+            matches!(kind, PaletteItemKind::Action(PaletteAction::RememberMemory));
+        if !opens_modal && !focuses_knowledge_editor {
             self.focus_handle.focus(window, cx);
         }
         self.sync_text_input_focused(window, cx);
@@ -1156,6 +1223,13 @@ impl BeadboardApp {
         match kind {
             PaletteItemKind::Action(action) => match action {
                 PaletteAction::CreateIssue => self.open_create_modal(false, window, cx),
+                PaletteAction::RememberMemory => {
+                    self.active_view = ActiveView::Knowledge;
+                    self.open_filter_popover = None;
+                    self.knowledge_state.active_tab = KnowledgeTab::Memories;
+                    self.refresh_stale_memories_for_scope(15, cx);
+                    self.open_memory_create(None, window, cx);
+                }
                 PaletteAction::CycleTheme => self.cycle_theme_mode(window, cx),
                 PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
                 PaletteAction::ToggleInspector => self.toggle_inspector(cx),
@@ -1176,6 +1250,9 @@ impl BeadboardApp {
                 self.inspector_visible = true;
                 cx.notify();
             }
+            PaletteItemKind::Memory(mem_key) => {
+                self.open_memory_from_palette(mem_key, window, cx);
+            }
         }
     }
 
@@ -1185,6 +1262,692 @@ impl BeadboardApp {
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
+    }
+
+    /// Clear the Knowledge view search query and keep `knowledge_search_input` in sync.
+    pub fn clear_knowledge_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.knowledge_state.search_query.clear();
+        self.knowledge_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Navigate to a specific memory from the `⌘K` Command Palette, expanding scope and clearing
+    /// conflicting search filters when needed.
+    pub fn open_memory_from_palette(
+        &mut self,
+        mem_key: MemoryKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_view = ActiveView::Knowledge;
+        self.open_filter_popover = None;
+        self.knowledge_state.active_tab = KnowledgeTab::Memories;
+        self.knowledge_state.pending_forget = None;
+
+        if let ProjectScope::SingleProject(ref scoped_id) = self.project_scope
+            && scoped_id != &mem_key.project_id
+        {
+            self.project_scope = ProjectScope::AllProjects;
+            self.filter.project_scope = ProjectScope::AllProjects;
+        }
+
+        self.knowledge_state
+            .collapsed_groups
+            .remove(&mem_key.project_id);
+
+        if !self.knowledge_state.search_query.trim().is_empty() {
+            let still_visible = filter_and_group_memories(
+                &self.store,
+                &self.project_scope,
+                &self.knowledge_state.search_query,
+            )
+            .iter()
+            .any(|g| g.items.iter().any(|r| r.key == mem_key));
+            if !still_visible {
+                self.clear_knowledge_search(window, cx);
+            }
+        }
+
+        self.select_memory_row(mem_key.clone(), window, cx);
+        self.scroll_memory_into_view(&mem_key);
+        self.refresh_stale_memories_for_scope(15, cx);
+    }
+
+    /// Open the inline Memory editor in `Create` mode inside View 6's right pane.
+    pub fn open_memory_create(
+        &mut self,
+        preferred_project_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_project_id) = resolve_remember_target_project(
+            preferred_project_id.as_deref(),
+            self.knowledge_state.selected_memory.as_ref(),
+            &self.project_scope,
+            &self.config,
+        ) else {
+            self.push_toast(
+                ToastLevel::Warning,
+                "Add a project before remembering a memory",
+                None,
+                cx,
+            );
+            return;
+        };
+
+        if self
+            .knowledge_state
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.is_dirty(cx))
+        {
+            if let Some(ref mut ed) = self.knowledge_state.editor {
+                ed.dirty_confirm_open = true;
+                ed.pending_action_after_discard =
+                    Some(PendingEditorAction::Create(Some(target_project_id)));
+            }
+            cx.notify();
+            return;
+        }
+
+        self.active_view = ActiveView::Knowledge;
+        self.open_filter_popover = None;
+        self.knowledge_state.active_tab = KnowledgeTab::Memories;
+        self.knowledge_state.pending_forget = None;
+
+        self.open_memory_editor_with_mode(
+            MemoryEditorMode::Create { target_project_id },
+            window,
+            cx,
+        );
+    }
+
+    /// Open the inline Memory editor in `Edit` mode pre-populated with `key`'s value.
+    pub fn open_memory_edit(
+        &mut self,
+        key: MemoryKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.store.get_memory(&key).cloned() else {
+            self.push_toast(
+                ToastLevel::Error,
+                format!("Could not find memory `{}` to edit", key.key),
+                None,
+                cx,
+            );
+            return;
+        };
+
+        if self
+            .knowledge_state
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.is_dirty(cx))
+        {
+            if let Some(ref mut ed) = self.knowledge_state.editor {
+                ed.dirty_confirm_open = true;
+                ed.pending_action_after_discard = Some(PendingEditorAction::Edit(key));
+            }
+            cx.notify();
+            return;
+        }
+
+        self.knowledge_state.active_tab = KnowledgeTab::Memories;
+        self.knowledge_state.selected_memory = Some(key.clone());
+        self.knowledge_state.pending_forget = None;
+
+        self.open_memory_editor_with_mode(
+            MemoryEditorMode::Edit {
+                key,
+                original_value: entry.value,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_memory_editor_with_mode(
+        &mut self,
+        mode: MemoryEditorMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_content = match &mode {
+            MemoryEditorMode::Create { .. } => String::new(),
+            MemoryEditorMode::Edit { original_value, .. } => original_value.clone(),
+        };
+
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Auto-slug from content if omitted (e.g. dolt-locking)")
+        });
+        let content_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Write a durable architecture decision, command, or invariant… (Markdown supported)")
+                .default_value(initial_content)
+                .soft_wrap(true)
+        });
+
+        let key_sub = cx.subscribe_in(
+            &key_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(ref mut ed) = this.knowledge_state.editor {
+                        ed.budget_exceeded_error = None;
+                        ed.error = None;
+                        ed.dirty_confirm_open = false;
+                        ed.pending_action_after_discard = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.text_input_focused = true;
+                }
+                InputEvent::Blur => {
+                    this.sync_text_input_focused(window, cx);
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    if *secondary {
+                        this.submit_memory_editor(false, window, cx);
+                    }
+                }
+            },
+        );
+
+        let content_sub =
+            cx.subscribe_in(
+                &content_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(ref mut ed) = this.knowledge_state.editor {
+                            ed.budget_exceeded_error = None;
+                            ed.error = None;
+                            ed.dirty_confirm_open = false;
+                            ed.pending_action_after_discard = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {
+                        this.text_input_focused = true;
+                    }
+                    InputEvent::Blur => {
+                        this.sync_text_input_focused(window, cx);
+                    }
+                    InputEvent::PressEnter { secondary, .. } => {
+                        if *secondary {
+                            this.submit_memory_editor(false, window, cx);
+                        }
+                    }
+                },
+            );
+
+        content_input.update(cx, |state, cx| state.focus(window, cx));
+
+        self.knowledge_state.editor = Some(MemoryEditorState {
+            mode,
+            key_input,
+            content_input,
+            submitting: false,
+            budget_exceeded_error: None,
+            error: None,
+            dirty_confirm_open: false,
+            pending_action_after_discard: None,
+            _subscriptions: vec![key_sub, content_sub],
+        });
+        self.active_pane = ActivePane::MainView;
+        self.text_input_focused = true;
+        cx.notify();
+    }
+
+    /// Select a memory row in View 6, guarding unsaved changes if the inline editor is dirty.
+    pub fn select_memory_row(
+        &mut self,
+        key: MemoryKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.knowledge_state.pending_forget = None;
+        if let Some(editor) = self.knowledge_state.editor.as_ref() {
+            if matches!(&editor.mode, MemoryEditorMode::Edit { key: k, .. } if k == &key) {
+                return;
+            }
+            if editor.is_dirty(cx) {
+                if let Some(ref mut ed) = self.knowledge_state.editor {
+                    ed.dirty_confirm_open = true;
+                    ed.pending_action_after_discard = Some(PendingEditorAction::Select(key));
+                }
+                cx.notify();
+                return;
+            }
+            self.knowledge_state.editor = None;
+        }
+        self.knowledge_state.selected_memory = Some(key);
+        self.active_pane = ActivePane::MainView;
+        self.focus_handle.focus(window, cx);
+        self.sync_text_input_focused(window, cx);
+        cx.notify();
+    }
+
+    /// Attempt to close the inline Memory editor, prompting inline if there are unsaved changes.
+    pub fn request_close_memory_editor(
+        &mut self,
+        pending_select: Option<MemoryKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_dirty = self
+            .knowledge_state
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.is_dirty(cx));
+        if is_dirty {
+            if let Some(ref mut ed) = self.knowledge_state.editor {
+                ed.dirty_confirm_open = true;
+                ed.pending_action_after_discard = pending_select.map(PendingEditorAction::Select);
+            }
+            cx.notify();
+            return;
+        }
+        self.knowledge_state.editor = None;
+        if let Some(key) = pending_select {
+            self.knowledge_state.selected_memory = Some(key);
+        }
+        self.focus_handle.focus(window, cx);
+        self.sync_text_input_focused(window, cx);
+        cx.notify();
+    }
+
+    /// Force-discard unsaved changes in the inline Memory editor and apply any queued action.
+    pub fn discard_memory_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending_action = self
+            .knowledge_state
+            .editor
+            .take()
+            .and_then(|ed| ed.pending_action_after_discard);
+        match pending_action {
+            Some(PendingEditorAction::Select(key)) => {
+                self.knowledge_state.selected_memory = Some(key);
+                self.focus_handle.focus(window, cx);
+                self.sync_text_input_focused(window, cx);
+                cx.notify();
+            }
+            Some(PendingEditorAction::Create(preferred_project_id)) => {
+                self.open_memory_create(preferred_project_id, window, cx);
+            }
+            Some(PendingEditorAction::Edit(key)) => {
+                self.open_memory_edit(key, window, cx);
+            }
+            None => {
+                self.focus_handle.focus(window, cx);
+                self.sync_text_input_focused(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Submit the active inline Memory editor via `actor.remember`, handling warnings and
+    /// `--force` budget recovery without losing editor text.
+    pub fn submit_memory_editor(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (target_project_id, explicit_key, content) = {
+            let Some(ref mut ed) = self.knowledge_state.editor else {
+                return;
+            };
+            let key_value = ed.key_input.read(cx).value().to_string();
+            let content_value = ed.content_input.read(cx).value().to_string();
+            if !can_save_memory(&ed.mode, &key_value, &content_value, ed.submitting) {
+                return;
+            }
+            let target_project_id = ed.mode.target_project_id().to_owned();
+            let explicit_key = match &ed.mode {
+                MemoryEditorMode::Edit { key, .. } => Some(key.key.clone()),
+                MemoryEditorMode::Create { .. } => {
+                    let trimmed = key_value.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+            };
+            ed.submitting = true;
+            ed.error = None;
+            if force {
+                ed.budget_exceeded_error = None;
+            }
+            (target_project_id, explicit_key, content_value)
+        };
+
+        let Some(project_cfg) = self.config.project_by_id(&target_project_id).cloned() else {
+            if let Some(ref mut ed) = self.knowledge_state.editor {
+                ed.submitting = false;
+                ed.error = Some("Target project is no longer configured.".to_owned());
+            }
+            cx.notify();
+            return;
+        };
+
+        self.actors.ensure_repo(&project_cfg.id, &project_cfg.path);
+        let Some(actor) = self.actors.get(&target_project_id) else {
+            if let Some(ref mut ed) = self.knowledge_state.editor {
+                ed.submitting = false;
+                ed.error = Some("Failed to initialize repository actor.".to_owned());
+            }
+            cx.notify();
+            return;
+        };
+
+        cx.notify();
+
+        let input = RememberInput {
+            key: explicit_key,
+            content,
+            force,
+        };
+        let fut = actor.remember(input);
+        let weak_this = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let res = fut.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak_this.update(cx, |app, cx| match res {
+                        Ok(result) => {
+                            let saved_key = result.entry.key.clone();
+                            app.store.upsert_memory(&target_project_id, result.entry);
+                            app.knowledge_state
+                                .collapsed_groups
+                                .remove(&target_project_id);
+                            let mem_key =
+                                MemoryKey::new(target_project_id.clone(), saved_key.clone());
+                            app.knowledge_state.selected_memory = Some(mem_key.clone());
+                            app.knowledge_state.editor = None;
+                            app.knowledge_state.pending_forget = None;
+                            app.focus_handle.focus(window, cx);
+                            app.sync_text_input_focused(window, cx);
+                            app.refresh_project_memories(target_project_id, cx);
+                            app.scroll_memory_into_view(&mem_key);
+                            if let Some(warning) = result.warning {
+                                app.push_toast(
+                                    ToastLevel::Warning,
+                                    format!("Saved {saved_key}: {warning}"),
+                                    None,
+                                    cx,
+                                );
+                            } else {
+                                app.push_toast(
+                                    ToastLevel::Success,
+                                    format!("Saved memory {saved_key}"),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                        Err(BdError::MemoryBudgetExceeded { message, hint }) => {
+                            if let Some(ref mut ed) = app.knowledge_state.editor {
+                                ed.submitting = false;
+                                ed.budget_exceeded_error = Some((message, hint));
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if let Some(ref mut ed) = app.knowledge_state.editor {
+                                ed.submitting = false;
+                                ed.error = Some(msg.clone());
+                            }
+                            app.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed to save memory: {msg}"),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Execute the confirmed inline Forget action, selecting an adjacent memory and offering an
+    /// Undo toast to restore it.
+    pub fn confirm_forget_memory(
+        &mut self,
+        key: MemoryKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project_cfg) = self.config.project_by_id(&key.project_id).cloned() else {
+            self.knowledge_state.pending_forget = None;
+            self.push_toast(
+                ToastLevel::Error,
+                format!("Project {} is not configured", key.project_id),
+                None,
+                cx,
+            );
+            return;
+        };
+        let Some(saved_value) = self.store.get_memory(&key).map(|m| m.value.clone()) else {
+            self.knowledge_state.pending_forget = None;
+            cx.notify();
+            return;
+        };
+
+        let query = self.knowledge_state.search_query.trim().to_owned();
+        let groups = filter_and_group_memories(&self.store, &self.project_scope, &query);
+        let flat_rows: Vec<_> = groups
+            .iter()
+            .flat_map(|g| g.items.iter().cloned())
+            .collect();
+        let next_selection = adjacent_memory_key(&flat_rows, &key);
+
+        self.actors.ensure_repo(&project_cfg.id, &project_cfg.path);
+        let Some(actor) = self.actors.get(&key.project_id) else {
+            self.knowledge_state.pending_forget = None;
+            return;
+        };
+
+        self.knowledge_state.pending_forget = None;
+        let fut = actor.forget(&key.key);
+        let weak_this = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let res = fut.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak_this.update(cx, |app, cx| match res {
+                        Ok(deleted) => {
+                            app.store.remove_memory(&key.project_id, &key.key);
+                            app.knowledge_state.selected_memory = next_selection;
+                            app.focus_handle.focus(window, cx);
+                            app.sync_text_input_focused(window, cx);
+                            app.refresh_project_memories(key.project_id.clone(), cx);
+                            if deleted {
+                                app.knowledge_state.last_forgotten =
+                                    Some((key.project_id.clone(), key.key.clone(), saved_value));
+                                app.push_undo_forget_toast(
+                                    format!("Forgot memory {}", key.key),
+                                    cx,
+                                );
+                            } else {
+                                app.push_toast(
+                                    ToastLevel::Info,
+                                    format!("Memory {} was already removed", key.key),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            app.focus_handle.focus(window, cx);
+                            app.sync_text_input_focused(window, cx);
+                            app.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed to forget {}: {err}", key.key),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Restore the last forgotten memory via `actor.remember` with `force: true`.
+    pub fn undo_last_forget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project_id, key, value)) = self.knowledge_state.last_forgotten.take() else {
+            return;
+        };
+        let Some(project_cfg) = self.config.project_by_id(&project_id).cloned() else {
+            self.push_toast(
+                ToastLevel::Error,
+                format!("Project {project_id} is not configured"),
+                None,
+                cx,
+            );
+            return;
+        };
+        self.actors.ensure_repo(&project_cfg.id, &project_cfg.path);
+        let Some(actor) = self.actors.get(&project_id) else {
+            return;
+        };
+
+        let fut = actor.remember(RememberInput {
+            key: Some(key.clone()),
+            content: value.clone(),
+            force: true,
+        });
+        let weak_this = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let res = fut.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak_this.update(cx, |app, cx| match res {
+                        Ok(result) => {
+                            let restored_key = result.entry.key.clone();
+                            app.store.upsert_memory(&project_id, result.entry);
+                            let mem_key = MemoryKey::new(project_id.clone(), restored_key.clone());
+                            app.knowledge_state.selected_memory = Some(mem_key.clone());
+                            app.knowledge_state.active_tab = KnowledgeTab::Memories;
+                            app.knowledge_state.collapsed_groups.remove(&project_id);
+                            app.focus_handle.focus(window, cx);
+                            app.sync_text_input_focused(window, cx);
+                            app.refresh_project_memories(project_id, cx);
+                            app.scroll_memory_into_view(&mem_key);
+                            app.push_toast(
+                                ToastLevel::Success,
+                                format!("Restored memory {restored_key}"),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            app.knowledge_state.last_forgotten =
+                                Some((project_id, key.clone(), value));
+                            app.push_toast(
+                                ToastLevel::Error,
+                                format!("Failed to restore {key}: {err}"),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn scroll_memory_into_view(&self, target: &MemoryKey) {
+        let query = self.knowledge_state.search_query.trim();
+        let groups = filter_and_group_memories(&self.store, &self.project_scope, query);
+        let enabled_repo_count = self.config.projects.iter().filter(|p| p.enabled).count();
+        let use_grouped = matches!(self.project_scope, ProjectScope::AllProjects)
+            && enabled_repo_count >= 2
+            && self.knowledge_state.is_grouped();
+        if let Some(child_idx) = memory_list_child_index(
+            &groups,
+            &self.knowledge_state.collapsed_groups,
+            use_grouped,
+            target,
+        ) {
+            self.knowledge_state
+                .list_scroll_handle
+                .scroll_to_item(child_idx);
+        }
+    }
+
+    fn knowledge_move_selection(&mut self, next: bool, cx: &mut Context<Self>) -> bool {
+        let query = self.knowledge_state.search_query.trim().to_owned();
+        match self.knowledge_state.active_tab {
+            KnowledgeTab::Memories => {
+                let groups = filter_and_group_memories(&self.store, &self.project_scope, &query);
+                let enabled_repo_count = self.config.projects.iter().filter(|p| p.enabled).count();
+                let use_grouped = matches!(self.project_scope, ProjectScope::AllProjects)
+                    && enabled_repo_count >= 2
+                    && self.knowledge_state.is_grouped();
+                let visible = visible_memory_rows(
+                    &groups,
+                    &self.knowledge_state.collapsed_groups,
+                    use_grouped,
+                );
+                let current_idx = self
+                    .knowledge_state
+                    .selected_memory
+                    .as_ref()
+                    .and_then(|sel| visible.iter().position(|r| &r.key == sel))
+                    .or(if visible.is_empty() { None } else { Some(0) });
+                if let Some(next_idx) = move_selection_index(visible.len(), current_idx, next) {
+                    let target = visible[next_idx].key.clone();
+                    self.knowledge_state.selected_memory = Some(target.clone());
+                    self.knowledge_state.pending_forget = None;
+                    if let Some(child_idx) = memory_list_child_index(
+                        &groups,
+                        &self.knowledge_state.collapsed_groups,
+                        use_grouped,
+                        &target,
+                    ) {
+                        self.knowledge_state
+                            .list_scroll_handle
+                            .scroll_to_item(child_idx);
+                    }
+                    cx.notify();
+                    return true;
+                }
+            }
+            KnowledgeTab::KvStore => {
+                let kv_rows = filter_kv_entries(&self.store, &self.project_scope, &query);
+                let current_idx = self
+                    .knowledge_state
+                    .selected_kv
+                    .as_ref()
+                    .and_then(|(pid, k)| {
+                        kv_rows
+                            .iter()
+                            .position(|r| &r.project_id == pid && &r.entry.key == k)
+                    })
+                    .or(if kv_rows.is_empty() { None } else { Some(0) });
+                if let Some(next_idx) = move_selection_index(kv_rows.len(), current_idx, next) {
+                    let row = &kv_rows[next_idx];
+                    self.knowledge_state.selected_kv =
+                        Some((row.project_id.clone(), row.entry.key.clone()));
+                    self.knowledge_state
+                        .list_scroll_handle
+                        .scroll_to_item(next_idx);
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Cycle appearance preference (`System` → `Light` → `Dark` → `System`), apply, and persist.
@@ -1233,6 +1996,7 @@ impl BeadboardApp {
         };
 
         self.loading_projects.insert(project_id.clone());
+        self.memories_loading.insert(project_id.clone());
         self.store
             .set_project_health(&project_id, RepoHealth::Syncing);
         cx.notify();
@@ -1240,14 +2004,19 @@ impl BeadboardApp {
         let list_fut = actor.list_all(false);
         let statuses_fut = actor.statuses();
         let types_fut = actor.types();
+        let knowledge_fut = actor.list_knowledge();
+        let budget_fut = actor.config_get("memories.budget-chars");
 
         cx.spawn(async move |this, cx| {
             let beads_res = list_fut.await;
             let statuses_res = statuses_fut.await;
             let types_res = types_fut.await;
+            let knowledge_res = knowledge_fut.await;
+            let budget_res = budget_fut.await;
 
             let _ = this.update(cx, |app, cx| {
                 app.loading_projects.remove(&project_id);
+                app.memories_loading.remove(&project_id);
                 match beads_res {
                     Ok(beads) => {
                         let statuses = statuses_res.unwrap_or_else(|err| {
@@ -1290,6 +2059,7 @@ impl BeadboardApp {
                         );
                     }
                 }
+                app.apply_knowledge_sync_result(&project_id, knowledge_res, budget_res);
                 if let Some(selected) = app.selected_bead.clone()
                     && selected.project_id == project_id
                 {
@@ -1299,6 +2069,99 @@ impl BeadboardApp {
             });
         })
         .detach();
+    }
+
+    /// Refresh only persistent memories, raw KV entries, and budget config for a single project.
+    pub fn refresh_project_memories(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let Some(project_cfg) = self.config.project_by_id(&project_id).cloned() else {
+            return;
+        };
+        self.actors.ensure_repo(&project_cfg.id, &project_cfg.path);
+        let Some(actor) = self.actors.get(&project_id) else {
+            return;
+        };
+
+        self.memories_loading.insert(project_id.clone());
+        cx.notify();
+
+        let knowledge_fut = actor.list_knowledge();
+        let budget_fut = actor.config_get("memories.budget-chars");
+
+        cx.spawn(async move |this, cx| {
+            let knowledge_res = knowledge_fut.await;
+            let budget_res = budget_fut.await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.memories_loading.remove(&project_id);
+                app.apply_knowledge_sync_result(&project_id, knowledge_res, budget_res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Refresh memories for any enabled repository in the active scope whose cache is older
+    /// than `max_age_secs` (or has never synced yet).
+    pub fn refresh_stale_memories_for_scope(&mut self, max_age_secs: i64, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        let max_age = chrono::Duration::seconds(max_age_secs.max(0));
+
+        let candidate_ids: Vec<String> = match &self.project_scope {
+            ProjectScope::AllProjects => self
+                .config
+                .projects
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id.clone())
+                .collect(),
+            ProjectScope::SingleProject(id) => self
+                .config
+                .project_by_id(id)
+                .filter(|p| p.enabled)
+                .map(|p| vec![p.id.clone()])
+                .unwrap_or_default(),
+        };
+
+        for id in candidate_ids {
+            if self.memories_loading.contains(&id) || self.loading_projects.contains(&id) {
+                continue;
+            }
+            if self.store.is_memories_stale(&id, now, max_age) {
+                self.refresh_project_memories(id, cx);
+            }
+        }
+    }
+
+    fn apply_knowledge_sync_result(
+        &mut self,
+        project_id: &str,
+        knowledge_res: Result<crate::beads::types::KnowledgeSnapshot, crate::beads::types::BdError>,
+        budget_res: Result<Option<String>, crate::beads::types::BdError>,
+    ) {
+        match knowledge_res {
+            Ok(snapshot) => {
+                let budget_chars = match budget_res {
+                    Ok(raw) => raw.as_deref().and_then(parse_budget_chars),
+                    Err(err) => {
+                        tracing::debug!(
+                            project_id,
+                            error = %err,
+                            "Failed to read memories.budget-chars"
+                        );
+                        self.store
+                            .project(project_id)
+                            .and_then(|p| p.memory_budget_chars)
+                    }
+                };
+                self.store
+                    .upsert_project_memories(project_id, snapshot, budget_chars, Utc::now());
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                tracing::debug!(project_id, error = %msg, "Failed to sync knowledge");
+                self.store.set_project_memories_error(project_id, Some(msg));
+            }
+        }
     }
 
     /// Push a non-blocking toast message to the bottom-right notification stack.
@@ -1316,6 +2179,25 @@ impl BeadboardApp {
             level,
             message: message.into(),
             retry_action,
+            undo_forget: false,
+        });
+        if self.toasts.len() > MAX_TOASTS {
+            let overflow = self.toasts.len() - MAX_TOASTS;
+            self.toasts.drain(0..overflow);
+        }
+        cx.notify();
+    }
+
+    /// Push an informational toast with a 1-click **`Undo`** button for the last forgotten memory.
+    pub fn push_undo_forget_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(ToastMessage {
+            id,
+            level: ToastLevel::Info,
+            message: message.into(),
+            retry_action: None,
+            undo_forget: true,
         });
         if self.toasts.len() > MAX_TOASTS {
             let overflow = self.toasts.len() - MAX_TOASTS;
@@ -1772,7 +2654,9 @@ impl BeadboardApp {
             }
             KeyCommand::ToggleInspector => {
                 cx.stop_propagation();
-                self.toggle_inspector(cx);
+                if self.active_view != ActiveView::Knowledge {
+                    self.toggle_inspector(cx);
+                }
             }
             KeyCommand::RefreshAll => {
                 cx.stop_propagation();
@@ -1792,11 +2676,45 @@ impl BeadboardApp {
             }
             KeyCommand::FindInDetails => {
                 cx.stop_propagation();
-                self.open_detail_find(window, cx);
+                if self.active_view == ActiveView::Knowledge {
+                    self.knowledge_search_input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                    self.text_input_focused = true;
+                    self.active_pane = ActivePane::MainView;
+                    cx.notify();
+                } else {
+                    self.open_detail_find(window, cx);
+                }
             }
             KeyCommand::CreateIssue => {
                 cx.stop_propagation();
-                self.open_create_modal(false, window, cx);
+                if self.active_view == ActiveView::Knowledge {
+                    self.open_memory_create(None, window, cx);
+                } else {
+                    self.open_create_modal(false, window, cx);
+                }
+            }
+            KeyCommand::EditMemory => {
+                if self.active_view == ActiveView::Knowledge
+                    && self.knowledge_state.active_tab == KnowledgeTab::Memories
+                    && self.knowledge_state.editor.is_none()
+                {
+                    let query = self.knowledge_state.search_query.trim().to_owned();
+                    let groups =
+                        filter_and_group_memories(&self.store, &self.project_scope, &query);
+                    let flat_rows: Vec<_> = groups
+                        .iter()
+                        .flat_map(|g| g.items.iter().cloned())
+                        .collect();
+                    if let Some(target) = self
+                        .knowledge_state
+                        .effective_selected_memory(&flat_rows)
+                        .map(|r| r.key.clone())
+                    {
+                        cx.stop_propagation();
+                        self.open_memory_edit(target, window, cx);
+                    }
+                }
             }
             KeyCommand::FocusSearch => {
                 cx.stop_propagation();
@@ -1804,8 +2722,13 @@ impl BeadboardApp {
                     self.toggle_shortcut_help(window, cx);
                     return;
                 }
-                self.search_input
-                    .update(cx, |state, cx| state.focus(window, cx));
+                if self.active_view == ActiveView::Knowledge {
+                    self.knowledge_search_input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                } else {
+                    self.search_input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                }
                 self.text_input_focused = true;
                 cx.notify();
             }
@@ -1848,6 +2771,43 @@ impl BeadboardApp {
                     cx.stop_propagation();
                     self.graph_state.cancel_connecting();
                     cx.notify();
+                    return;
+                }
+                if self.active_view == ActiveView::Knowledge {
+                    if self.knowledge_state.editor.is_some() {
+                        cx.stop_propagation();
+                        self.request_close_memory_editor(None, window, cx);
+                        return;
+                    }
+                    if self.knowledge_state.pending_forget.is_some() {
+                        cx.stop_propagation();
+                        self.knowledge_state.pending_forget = None;
+                        self.focus_handle.focus(window, cx);
+                        self.sync_text_input_focused(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    if !self.knowledge_state.search_query.trim().is_empty() {
+                        cx.stop_propagation();
+                        self.clear_knowledge_search(window, cx);
+                        self.focus_handle.focus(window, cx);
+                        self.sync_text_input_focused(window, cx);
+                        return;
+                    }
+                    if self
+                        .knowledge_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                        || self.text_input_focused
+                    {
+                        cx.stop_propagation();
+                        self.focus_handle.focus(window, cx);
+                        self.active_pane = ActivePane::MainView;
+                        self.sync_text_input_focused(window, cx);
+                        cx.notify();
+                        return;
+                    }
                     return;
                 }
                 let has_popover = self.has_open_popover
@@ -1909,6 +2869,12 @@ impl BeadboardApp {
                         cx.stop_propagation();
                         self.select_bead(Some(next), cx);
                     }
+                } else if self.active_view == ActiveView::Knowledge
+                    && self.active_pane == ActivePane::MainView
+                    && self.knowledge_state.editor.is_none()
+                    && self.knowledge_move_selection(true, cx)
+                {
+                    cx.stop_propagation();
                 }
             }
             KeyCommand::MoveSelectionPrev => {
@@ -1924,6 +2890,12 @@ impl BeadboardApp {
                         cx.stop_propagation();
                         self.select_bead(Some(prev), cx);
                     }
+                } else if self.active_view == ActiveView::Knowledge
+                    && self.active_pane == ActivePane::MainView
+                    && self.knowledge_state.editor.is_none()
+                    && self.knowledge_move_selection(false, cx)
+                {
+                    cx.stop_propagation();
                 }
             }
             KeyCommand::CollapseOrParent => {
@@ -2148,7 +3120,7 @@ impl BeadboardApp {
                             .child(div().truncate().child(scope_label)),
                     ),
             )
-            // Center: segmented view switcher (1-5)
+            // Center: segmented view switcher (1-6)
             .child(
                 div()
                     .flex()
@@ -2170,9 +3142,9 @@ impl BeadboardApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .h(px(28.))
-                            .px_2p5()
+                            .px_2()
                             .rounded(px(5.))
                             .cursor_pointer()
                             .text_size(px(13.))
@@ -2229,14 +3201,27 @@ impl BeadboardApp {
                             })
                     })),
             )
-            // Right: + Create, Resume draft pill, ⌘K search pill, Refresh, Inspector toggle
+            // Right: + Create (or + Remember on View 6), Resume draft pill, ⌘K search pill, Refresh, Inspector toggle
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(
+                    .child(if self.active_view == ActiveView::Knowledge {
+                        Button::new("toolbar-remember-btn")
+                            .primary()
+                            .small()
+                            .h(px(28.))
+                            .text_size(px(13.))
+                            .icon(IconName::Plus)
+                            .label("Remember")
+                            .tooltip("Remember New Memory (n)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_memory_create(None, window, cx);
+                            }))
+                            .into_any_element()
+                    } else {
                         Button::new("create-issue")
                             .primary()
                             .small()
@@ -2247,33 +3232,38 @@ impl BeadboardApp {
                             .tooltip("Create Issue (n)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_create_modal(false, window, cx);
-                            })),
-                    )
-                    .when(self.saved_create_draft.is_some(), |this| {
-                        this.child(
-                            div()
-                                .id("resume-draft-pill")
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(palette.accent_primary.alpha(0.45))
-                                .bg(palette.bg_selected)
-                                .text_size(px(12.5))
-                                .text_color(palette.accent_primary)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(palette.accent_primary))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_create_modal(true, window, cx);
-                                }))
-                                .child("◌")
-                                .child("Resume draft"),
-                        )
+                            }))
+                            .into_any_element()
                     })
+                    .when(
+                        self.active_view != ActiveView::Knowledge
+                            && self.saved_create_draft.is_some(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("resume-draft-pill")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(palette.accent_primary.alpha(0.45))
+                                    .bg(palette.bg_selected)
+                                    .text_size(px(12.5))
+                                    .text_color(palette.accent_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(palette.accent_primary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create_modal(true, window, cx);
+                                    }))
+                                    .child("◌")
+                                    .child("Resume draft"),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .id("command-palette-pill")
@@ -2308,16 +3298,18 @@ impl BeadboardApp {
                                 this.refresh_all(cx);
                             })),
                     )
-                    .child(
-                        Button::new("toggle-inspector")
-                            .ghost()
-                            .small()
-                            .icon(inspector_icon)
-                            .tooltip("Toggle Inspector (⌘\\)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_inspector(cx);
-                            })),
-                    ),
+                    .when(self.active_view != ActiveView::Knowledge, |this| {
+                        this.child(
+                            Button::new("toggle-inspector")
+                                .ghost()
+                                .small()
+                                .icon(inspector_icon)
+                                .tooltip("Toggle Inspector (⌘\\)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_inspector(cx);
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -3097,10 +4089,17 @@ impl BeadboardApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_empty_workspace = self.config.projects.is_empty();
+        let is_knowledge = self.active_view == ActiveView::Knowledge;
         let banners = render_workspace_banners(self, palette, cx);
-        let filter_popover = self
-            .open_filter_popover
+        let filter_popover = (!is_knowledge)
+            .then_some(self.open_filter_popover)
+            .flatten()
             .map(|kind| self.render_filter_popover(kind, palette, cx));
+        let row_2 = if is_knowledge {
+            knowledge_view::render_knowledge_toolbar(self, palette, cx).into_any_element()
+        } else {
+            self.render_top_row_2(palette, cx).into_any_element()
+        };
 
         div()
             .relative()
@@ -3111,7 +4110,7 @@ impl BeadboardApp {
             .overflow_hidden()
             .bg(palette.bg_canvas)
             .child(self.render_top_row_1(palette, cx))
-            .child(self.render_top_row_2(palette, cx))
+            .child(row_2)
             .when_some(banners, |this, el| this.child(el))
             .child(
                 div()
@@ -3154,6 +4153,7 @@ impl BeadboardApp {
                 };
                 let toast_id = toast.id;
                 let retry_project = toast.retry_action.clone();
+                let show_undo = toast.undo_forget && self.knowledge_state.last_forgotten.is_some();
 
                 div()
                     .flex()
@@ -3187,7 +4187,20 @@ impl BeadboardApp {
                             .flex()
                             .flex_row()
                             .items_center()
+                            .flex_none()
                             .gap_1()
+                            .when(show_undo, |this| {
+                                this.child(
+                                    Button::new(("toast-undo", toast_id))
+                                        .outline()
+                                        .small()
+                                        .label("Undo")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_toast(toast_id, cx);
+                                            this.undo_last_forget(window, cx);
+                                        })),
+                                )
+                            })
                             .when_some(retry_project, |this, project_id| {
                                 this.child(
                                     Button::new(("toast-retry", toast_id))
@@ -3225,6 +4238,8 @@ impl Focusable for BeadboardApp {
 impl Render for BeadboardApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = BeadPalette::from_app(cx);
+        let effective_inspector_visible =
+            self.inspector_visible && self.active_view != ActiveView::Knowledge;
         let center = self.render_center_pane(&palette, cx);
         let inspector = render_detail_inspector(self, &palette, cx);
         let sidebar = render_sidebar(self, &palette, cx);
@@ -3250,7 +4265,7 @@ impl Render for BeadboardApp {
                                     .size(px(INSPECTOR_DEFAULT_WIDTH))
                                     .size_range(px(INSPECTOR_MIN_WIDTH)..px(INSPECTOR_MAX_WIDTH))
                                     .fixed()
-                                    .visible(self.inspector_visible)
+                                    .visible(effective_inspector_visible)
                                     .child(inspector),
                             ),
                     ),
@@ -3271,7 +4286,7 @@ impl Render for BeadboardApp {
                         .size(px(INSPECTOR_DEFAULT_WIDTH))
                         .size_range(px(INSPECTOR_MIN_WIDTH)..px(INSPECTOR_MAX_WIDTH))
                         .fixed()
-                        .visible(self.inspector_visible)
+                        .visible(effective_inspector_visible)
                         .child(inspector),
                 )
                 .into_any_element()
@@ -3369,6 +4384,10 @@ fn humanize_filter_label(raw: &str) -> String {
         }
     }
     if out.is_empty() { raw.to_owned() } else { out }
+}
+
+fn parse_budget_chars(raw: &str) -> Option<usize> {
+    raw.trim().parse::<usize>().ok().filter(|&n| n > 0)
 }
 
 fn priority_name(priority: u8) -> &'static str {

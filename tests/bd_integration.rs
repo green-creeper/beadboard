@@ -13,7 +13,10 @@ use smol::channel::unbounded;
 
 use beadboard::beads::actor::{RepoActorPool, RetryPolicy};
 use beadboard::beads::client::BdClient;
-use beadboard::beads::types::{BeadKey, CreateBeadInput, UpdateBeadInput};
+use beadboard::beads::types::{
+    BdError, BeadKey, CreateBeadInput, KvEntry, MemoryEntry, RememberAction, RememberInput,
+    UpdateBeadInput,
+};
 use beadboard::beads::watcher::{
     EventsWatcher, ProcessRegistry, ReloadReason, RepoHealth, WatcherConfig, WatcherEvent,
 };
@@ -701,4 +704,252 @@ fn watcher_streams_live_events_into_store_preserving_relations_and_counts() {
 
     watcher.stop();
     assert!(registry.is_empty());
+}
+
+#[test]
+fn knowledge_memories_kv_and_budget_lifecycle() {
+    let repo = TempBeadsRepo::new("knowledge", "test");
+    let mut pool = RepoActorPool::with_config(&repo.bd_bin, None, RetryPolicy::default());
+    let actor = pool.ensure_repo("test-knowledge", &repo.repo_path);
+
+    smol::block_on(async {
+        let initial = actor
+            .list_knowledge()
+            .await
+            .expect("initial list_knowledge");
+        assert!(initial.memories.is_empty());
+        assert!(initial.kv_entries.is_empty());
+
+        assert_eq!(
+            actor
+                .config_get("memories.budget-chars")
+                .await
+                .expect("unset config_get"),
+            None
+        );
+
+        // Auto-slug remember.
+        let auto = actor
+            .remember(RememberInput {
+                key: None,
+                content: "Always run cargo fmt before commit".into(),
+                force: false,
+            })
+            .await
+            .expect("auto-slug remember");
+        assert_eq!(auto.action, RememberAction::Remembered);
+        assert_eq!(auto.entry.key, "always-run-cargo-fmt-before-commit");
+        assert_eq!(auto.entry.value, "Always run cargo fmt before commit");
+        assert_eq!(auto.warning, None);
+
+        // Explicit key remember + overwrite.
+        let created = actor
+            .remember(RememberInput {
+                key: Some("arch-note".into()),
+                content: "Use RepoActor for Dolt access".into(),
+                force: false,
+            })
+            .await
+            .expect("explicit remember");
+        assert_eq!(created.action, RememberAction::Remembered);
+        assert_eq!(created.entry.key, "arch-note");
+
+        let updated = actor
+            .remember(RememberInput {
+                key: Some("arch-note".into()),
+                content: "Updated RepoActor note".into(),
+                force: false,
+            })
+            .await
+            .expect("overwrite remember");
+        assert_eq!(updated.action, RememberAction::Updated);
+        assert_eq!(updated.entry.value, "Updated RepoActor note");
+
+        // Edge-case keys and leading-dash content.
+        for (key, value) in [
+            ("-dash-key", "Dash key value"),
+            ("space key", "Space key value"),
+            ("dash-content", "--leading-dash content"),
+            ("memory.nested", "Nested prefix"),
+        ] {
+            let res = actor
+                .remember(RememberInput {
+                    key: Some(key.into()),
+                    content: value.into(),
+                    force: false,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("remember {key:?} failed: {e}"));
+            assert_eq!(res.entry.key, key);
+            assert_eq!(res.entry.value, value);
+        }
+
+        // Single-word content without explicit key fails cleanly with CommandFailed.
+        let single_word_err = actor
+            .remember(RememberInput {
+                key: None,
+                content: "solo".into(),
+                force: false,
+            })
+            .await
+            .expect_err("single-word remember without --key must fail");
+        assert!(
+            matches!(single_word_err, BdError::CommandFailed { .. }),
+            "expected CommandFailed for single-word remember, got {single_word_err:?}"
+        );
+
+        // Populate raw KV entries including `schema_version` to confirm envelope isolation.
+        run_cmd(
+            &repo.repo_path,
+            &repo.bd_bin,
+            &["kv", "set", "--json", "--", "schema_version", "custom-sv"],
+        );
+        run_cmd(
+            &repo.repo_path,
+            &repo.bd_bin,
+            &["kv", "set", "--json", "--", "foo.bar", "baz"],
+        );
+
+        // Verify combined snapshot partitioning and sorting.
+        let snapshot = actor
+            .list_knowledge()
+            .await
+            .expect("populated list_knowledge");
+        assert_eq!(
+            snapshot.kv_entries,
+            vec![
+                KvEntry {
+                    key: "foo.bar".into(),
+                    value: "baz".into(),
+                },
+                KvEntry {
+                    key: "schema_version".into(),
+                    value: "custom-sv".into(),
+                },
+            ]
+        );
+        let expected_keys: Vec<&str> = snapshot.memories.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            expected_keys,
+            vec![
+                "-dash-key",
+                "always-run-cargo-fmt-before-commit",
+                "arch-note",
+                "dash-content",
+                "memory.nested",
+                "space key",
+            ]
+        );
+
+        // Verify list_memories matches list_knowledge.memories.
+        let memories = actor.list_memories().await.expect("list_memories");
+        assert_eq!(memories, snapshot.memories);
+
+        // Verify recall (found, dash key, space key, missing).
+        assert_eq!(
+            actor.recall("arch-note").await.expect("recall arch-note"),
+            Some(MemoryEntry {
+                key: "arch-note".into(),
+                value: "Updated RepoActor note".into(),
+            })
+        );
+        assert_eq!(
+            actor.recall("-dash-key").await.expect("recall -dash-key"),
+            Some(MemoryEntry {
+                key: "-dash-key".into(),
+                value: "Dash key value".into(),
+            })
+        );
+        assert_eq!(
+            actor.recall("space key").await.expect("recall space key"),
+            Some(MemoryEntry {
+                key: "space key".into(),
+                value: "Space key value".into(),
+            })
+        );
+        assert_eq!(
+            actor
+                .recall("does-not-exist")
+                .await
+                .expect("recall missing"),
+            None
+        );
+
+        // Configure budget right above current corpus + a small entry so we test:
+        // 1) warning at 80–99%
+        // 2) refusal at >=100% -> BdError::MemoryBudgetExceeded
+        // 3) --force override -> Ok with warning
+        let current_bytes: usize = snapshot
+            .memories
+            .iter()
+            .map(MemoryEntry::corpus_bytes)
+            .sum();
+        let warn_entry = RememberInput {
+            key: Some("w1".into()),
+            content: "0123456789".into(), // 2 + 10 = 12 bytes
+            force: false,
+        };
+        let warn_total =
+            current_bytes + warn_entry.key.as_ref().unwrap().len() + warn_entry.content.len();
+        // Choose budget so warn_total is ~90% of budget (between 80% and 99%).
+        let budget = (warn_total * 10).div_ceil(9);
+        let budget_str = budget.to_string();
+        run_cmd(
+            &repo.repo_path,
+            &repo.bd_bin,
+            &["config", "set", "memories.budget-chars", &budget_str],
+        );
+
+        assert_eq!(
+            actor
+                .config_get("memories.budget-chars")
+                .await
+                .expect("configured config_get"),
+            Some(budget_str)
+        );
+
+        let warned = actor
+            .remember(warn_entry)
+            .await
+            .expect("80-99% budget remember should succeed");
+        assert!(
+            warned.warning.is_some(),
+            "expected stderr budget warning at ~90%, got {warned:?}"
+        );
+
+        let over_input = RememberInput {
+            key: Some("over".into()),
+            content: "x".repeat(budget),
+            force: false,
+        };
+        let over_err = actor
+            .remember(over_input.clone())
+            .await
+            .expect_err("over-budget remember must be refused without --force");
+        match over_err {
+            BdError::MemoryBudgetExceeded { message, hint } => {
+                assert!(!message.is_empty());
+                assert!(hint.is_some(), "expected hint in budget error");
+            }
+            other => panic!("expected MemoryBudgetExceeded, got {other:?}"),
+        }
+
+        let forced = actor
+            .remember(RememberInput {
+                force: true,
+                ..over_input
+            })
+            .await
+            .expect("over-budget remember with --force must succeed");
+        assert_eq!(forced.action, RememberAction::Remembered);
+        assert!(
+            forced.warning.is_some(),
+            "expected stderr warning on forced over-budget write, got {forced:?}"
+        );
+
+        // Forget existing, leading-dash, and missing keys.
+        assert!(actor.forget("arch-note").await.expect("forget arch-note"));
+        assert!(actor.forget("-dash-key").await.expect("forget -dash-key"));
+        assert!(!actor.forget("arch-note").await.expect("forget missing"));
+    });
 }

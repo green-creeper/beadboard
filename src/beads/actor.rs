@@ -15,7 +15,10 @@ use std::time::Duration;
 use smol::channel::{Sender, bounded, unbounded};
 
 use crate::beads::client::BdClient;
-use crate::beads::types::{BdError, Bead, BeadDetail, CreateBeadInput, StatusDef, UpdateBeadInput};
+use crate::beads::types::{
+    BdError, Bead, BeadDetail, CreateBeadInput, KnowledgeSnapshot, MemoryEntry, RememberInput,
+    RememberResult, StatusDef, UpdateBeadInput,
+};
 
 /// Backoff configuration for transient embedded-Dolt lock errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +88,12 @@ pub trait BdExecutor: Send + Sync + 'static {
     fn human_dismiss(&self, repo: &Path, id: &str, close: bool) -> Result<(), BdError>;
     fn delete(&self, repo: &Path, id: &str) -> Result<(), BdError>;
     fn enable_events_journal(&self, repo: &Path) -> Result<(), BdError>;
+    fn list_knowledge(&self, repo: &Path) -> Result<KnowledgeSnapshot, BdError>;
+    fn list_memories(&self, repo: &Path) -> Result<Vec<MemoryEntry>, BdError>;
+    fn recall(&self, repo: &Path, key: &str) -> Result<Option<MemoryEntry>, BdError>;
+    fn remember(&self, repo: &Path, input: &RememberInput) -> Result<RememberResult, BdError>;
+    fn forget(&self, repo: &Path, key: &str) -> Result<bool, BdError>;
+    fn config_get(&self, repo: &Path, key: &str) -> Result<Option<String>, BdError>;
 }
 
 impl BdExecutor for BdClient {
@@ -159,6 +168,30 @@ impl BdExecutor for BdClient {
     fn enable_events_journal(&self, repo: &Path) -> Result<(), BdError> {
         BdClient::enable_events_journal(self, repo)
     }
+
+    fn list_knowledge(&self, repo: &Path) -> Result<KnowledgeSnapshot, BdError> {
+        BdClient::list_knowledge(self, repo)
+    }
+
+    fn list_memories(&self, repo: &Path) -> Result<Vec<MemoryEntry>, BdError> {
+        BdClient::list_memories(self, repo)
+    }
+
+    fn recall(&self, repo: &Path, key: &str) -> Result<Option<MemoryEntry>, BdError> {
+        BdClient::recall(self, repo, key)
+    }
+
+    fn remember(&self, repo: &Path, input: &RememberInput) -> Result<RememberResult, BdError> {
+        BdClient::remember(self, repo, input)
+    }
+
+    fn forget(&self, repo: &Path, key: &str) -> Result<bool, BdError> {
+        BdClient::forget(self, repo, key)
+    }
+
+    fn config_get(&self, repo: &Path, key: &str) -> Result<Option<String>, BdError> {
+        BdClient::config_get(self, repo, key)
+    }
 }
 
 enum RepoCommand {
@@ -227,6 +260,28 @@ enum RepoCommand {
     },
     EnableEventsJournal {
         reply: Sender<Result<(), BdError>>,
+    },
+    ListKnowledge {
+        reply: Sender<Result<KnowledgeSnapshot, BdError>>,
+    },
+    ListMemories {
+        reply: Sender<Result<Vec<MemoryEntry>, BdError>>,
+    },
+    Recall {
+        key: String,
+        reply: Sender<Result<Option<MemoryEntry>, BdError>>,
+    },
+    Remember {
+        input: RememberInput,
+        reply: Sender<Result<RememberResult, BdError>>,
+    },
+    Forget {
+        key: String,
+        reply: Sender<Result<bool, BdError>>,
+    },
+    ConfigGet {
+        key: String,
+        reply: Sender<Result<Option<String>, BdError>>,
     },
     ReplaceExecutor(Arc<dyn BdExecutor>),
 }
@@ -513,6 +568,55 @@ impl RepoActor {
         self.send_command(|reply| RepoCommand::EnableEventsJournal { reply })
     }
 
+    /// Fetch both persistent memories and raw KV entries in a single `bd kv list` call.
+    pub fn list_knowledge(
+        &self,
+    ) -> impl Future<Output = Result<KnowledgeSnapshot, BdError>> + Send + 'static + use<> {
+        self.send_command(|reply| RepoCommand::ListKnowledge { reply })
+    }
+
+    /// List all persistent memories sorted by key.
+    pub fn list_memories(
+        &self,
+    ) -> impl Future<Output = Result<Vec<MemoryEntry>, BdError>> + Send + 'static + use<> {
+        self.send_command(|reply| RepoCommand::ListMemories { reply })
+    }
+
+    /// Recall a single persistent memory by key.
+    pub fn recall(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<MemoryEntry>, BdError>> + Send + 'static + use<> {
+        let key = key.to_owned();
+        self.send_command(move |reply| RepoCommand::Recall { key, reply })
+    }
+
+    /// Write or update a persistent memory via `bd remember`.
+    pub fn remember(
+        &self,
+        input: RememberInput,
+    ) -> impl Future<Output = Result<RememberResult, BdError>> + Send + 'static + use<> {
+        self.send_command(move |reply| RepoCommand::Remember { input, reply })
+    }
+
+    /// Delete a persistent memory by key.
+    pub fn forget(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<bool, BdError>> + Send + 'static + use<> {
+        let key = key.to_owned();
+        self.send_command(move |reply| RepoCommand::Forget { key, reply })
+    }
+
+    /// Read a configuration value via `bd config get`.
+    pub fn config_get(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<String>, BdError>> + Send + 'static + use<> {
+        let key = key.to_owned();
+        self.send_command(move |reply| RepoCommand::ConfigGet { key, reply })
+    }
+
     /// Enqueue a command synchronously and return a `'static` future awaiting its reply.
     fn send_command<T, F>(
         &self,
@@ -672,6 +776,42 @@ fn run_worker(
             RepoCommand::EnableEventsJournal { reply } => {
                 let res = execute_with_retry(&project_id, "config set", &retry_policy, || {
                     executor.enable_events_journal(&repo_path)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::ListKnowledge { reply } => {
+                let res = execute_with_retry(&project_id, "kv list", &retry_policy, || {
+                    executor.list_knowledge(&repo_path)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::ListMemories { reply } => {
+                let res = execute_with_retry(&project_id, "memories", &retry_policy, || {
+                    executor.list_memories(&repo_path)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::Recall { key, reply } => {
+                let res = execute_with_retry(&project_id, "recall", &retry_policy, || {
+                    executor.recall(&repo_path, &key)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::Remember { input, reply } => {
+                let res = execute_with_retry(&project_id, "remember", &retry_policy, || {
+                    executor.remember(&repo_path, &input)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::Forget { key, reply } => {
+                let res = execute_with_retry(&project_id, "forget", &retry_policy, || {
+                    executor.forget(&repo_path, &key)
+                });
+                let _ = reply.try_send(res);
+            }
+            RepoCommand::ConfigGet { key, reply } => {
+                let res = execute_with_retry(&project_id, "config get", &retry_policy, || {
+                    executor.config_get(&repo_path, &key)
                 });
                 let _ = reply.try_send(res);
             }
@@ -1021,6 +1161,37 @@ mod tests {
 
         fn enable_events_journal(&self, _repo: &Path) -> Result<(), BdError> {
             Ok(())
+        }
+
+        fn list_knowledge(&self, _repo: &Path) -> Result<KnowledgeSnapshot, BdError> {
+            Ok(KnowledgeSnapshot::default())
+        }
+
+        fn list_memories(&self, _repo: &Path) -> Result<Vec<MemoryEntry>, BdError> {
+            Ok(Vec::new())
+        }
+
+        fn recall(&self, _repo: &Path, _key: &str) -> Result<Option<MemoryEntry>, BdError> {
+            Ok(None)
+        }
+
+        fn remember(&self, _repo: &Path, input: &RememberInput) -> Result<RememberResult, BdError> {
+            Ok(RememberResult {
+                action: crate::beads::types::RememberAction::Remembered,
+                entry: MemoryEntry {
+                    key: input.key.clone().unwrap_or_else(|| "auto".to_owned()),
+                    value: input.content.clone(),
+                },
+                warning: None,
+            })
+        }
+
+        fn forget(&self, _repo: &Path, _key: &str) -> Result<bool, BdError> {
+            Ok(false)
+        }
+
+        fn config_get(&self, _repo: &Path, _key: &str) -> Result<Option<String>, BdError> {
+            Ok(None)
         }
     }
 

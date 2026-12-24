@@ -1,8 +1,9 @@
 //! Centered `⌘K` Command Palette with fuzzy search across actions, views, projects, and issues.
 
-use gpui_kit::component::IconName;
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::theme::Theme as GpuiTheme;
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, ScrollHandle,
@@ -10,14 +11,17 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
-use crate::beads::types::{BeadKey, StatusCategory};
+use crate::beads::types::{BeadKey, MemoryKey, StatusCategory};
 use crate::config::{AppConfig, ProjectColor, ThemeMode};
+use crate::store::knowledge::plain_text_preview;
 use crate::store::{ProjectScope, UnifiedStore};
 use crate::ui::app_shell::BeadboardApp;
 use crate::ui::state::ActiveView;
 use crate::ui::theme::BeadPalette;
 
 const MAX_DEFAULT_ISSUES: usize = 25;
+const MAX_DEFAULT_MEMORIES: usize = 10;
+const MAX_FILTERED_MEMORIES: usize = 15;
 const MAX_FILTERED_RESULTS: usize = 45;
 
 /// Section headings inside the Command Palette results list.
@@ -27,6 +31,7 @@ pub enum PaletteSection {
     Views,
     Projects,
     Issues,
+    Memories,
 }
 
 impl PaletteSection {
@@ -36,6 +41,7 @@ impl PaletteSection {
             Self::Views => "Views",
             Self::Projects => "Projects",
             Self::Issues => "Issues",
+            Self::Memories => "Memories",
         }
     }
 }
@@ -44,6 +50,7 @@ impl PaletteSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PaletteAction {
     CreateIssue,
+    RememberMemory,
     CycleTheme,
     ToggleSidebar,
     ToggleInspector,
@@ -58,6 +65,7 @@ pub enum PaletteItemKind {
     View(ActiveView),
     Project(ProjectScope),
     Issue(BeadKey),
+    Memory(MemoryKey),
 }
 
 /// Single searchable entry in the `⌘K` Command Palette.
@@ -74,6 +82,8 @@ pub struct PaletteItem {
     pub is_blocked: bool,
     pub needs_you: bool,
     pub project_color: Option<ProjectColor>,
+    pub memory_preview: Option<String>,
+    pub memory_value_search: Option<String>,
     pub score: i32,
 }
 
@@ -143,6 +153,31 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     Some(score)
 }
 
+/// Case-insensitive substring / whitespace-token containment matcher for memory values.
+///
+/// Every whitespace-separated token in `query` must appear as a contiguous substring in `value`,
+/// avoiding scattered cross-word subsequence noise. Scores stay below exact/prefix key matches.
+fn memory_value_match_score(query: &str, value: &str) -> Option<i32> {
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    let val_lower = value.to_ascii_lowercase();
+    if val_lower.is_empty() {
+        return None;
+    }
+
+    let mut first_pos = usize::MAX;
+    for token in q_lower.split_whitespace() {
+        let pos = val_lower.find(token)?;
+        first_pos = first_pos.min(pos);
+    }
+
+    let phrase_bonus = if val_lower.contains(&q_lower) { 40 } else { 0 };
+    let pos_penalty = (first_pos.min(120) as i32) / 2;
+    Some(220 + phrase_bonus - pos_penalty)
+}
+
 /// Build the full catalog of Command Palette items from current config and store state.
 pub fn build_palette_items(
     config: &AppConfig,
@@ -165,6 +200,12 @@ pub fn build_palette_items(
             "Create New Issue",
             None,
             Some("n"),
+        ),
+        (
+            PaletteAction::RememberMemory,
+            "Remember New Memory",
+            Some("Knowledge".to_owned()),
+            None,
         ),
         (
             PaletteAction::CycleTheme,
@@ -215,6 +256,8 @@ pub fn build_palette_items(
             is_blocked: false,
             needs_you: false,
             project_color: None,
+            memory_preview: None,
+            memory_value_search: None,
             score: 0,
         });
     }
@@ -227,6 +270,7 @@ pub fn build_palette_items(
             ActiveView::Focus => "Focus",
             ActiveView::Graph => "Graph",
             ActiveView::Epics => "Epics & Insights",
+            ActiveView::Knowledge => "Knowledge",
         };
         let shortcut = match view {
             ActiveView::Tree => "1",
@@ -234,6 +278,7 @@ pub fn build_palette_items(
             ActiveView::Focus => "3",
             ActiveView::Graph => "4",
             ActiveView::Epics => "5",
+            ActiveView::Knowledge => "6",
         };
         items.push(PaletteItem {
             kind: PaletteItemKind::View(view),
@@ -247,6 +292,8 @@ pub fn build_palette_items(
             is_blocked: false,
             needs_you: false,
             project_color: None,
+            memory_preview: None,
+            memory_value_search: None,
             score: 0,
         });
     }
@@ -272,6 +319,8 @@ pub fn build_palette_items(
         is_blocked: false,
         needs_you: false,
         project_color: None,
+        memory_preview: None,
+        memory_value_search: None,
         score: 0,
     });
 
@@ -290,6 +339,8 @@ pub fn build_palette_items(
             is_blocked: false,
             needs_you: false,
             project_color: Some(project.color),
+            memory_preview: None,
+            memory_value_search: None,
             score: 0,
         });
     }
@@ -334,6 +385,8 @@ pub fn build_palette_items(
             is_blocked,
             needs_you,
             project_color: Some(project.color),
+            memory_preview: None,
+            memory_value_search: None,
             score: rank_score,
         });
     }
@@ -344,6 +397,42 @@ pub fn build_palette_items(
             .then_with(|| a.bead_id.cmp(&b.bead_id))
     });
     items.extend(issue_items);
+
+    // 5. Persistent memories across all enabled projects
+    let mut memory_items = Vec::new();
+    for (project_id, snapshot) in store.projects() {
+        let Some(project) = config.project_by_id(project_id) else {
+            continue;
+        };
+        if !project.enabled {
+            continue;
+        }
+        for entry in snapshot.memories.values() {
+            let preview = plain_text_preview(&entry.value, 96);
+            memory_items.push(PaletteItem {
+                kind: PaletteItemKind::Memory(MemoryKey::new(project_id, &entry.key)),
+                section: PaletteSection::Memories,
+                title: entry.key.clone(),
+                subtitle: Some(project.name.clone()),
+                shortcut: None,
+                bead_id: None,
+                status_raw: None,
+                status_category: None,
+                is_blocked: false,
+                needs_you: false,
+                project_color: Some(project.color),
+                memory_preview: (!preview.is_empty()).then_some(preview),
+                memory_value_search: Some(entry.value.clone()),
+                score: 0,
+            });
+        }
+    }
+    memory_items.sort_by(|a, b| {
+        a.subtitle
+            .cmp(&b.subtitle)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    items.extend(memory_items);
 
     items
 }
@@ -358,12 +447,19 @@ pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteIt
     if trimmed.is_empty() {
         let mut out = Vec::new();
         let mut issue_count = 0usize;
+        let mut memory_count = 0usize;
         for item in items {
             if item.section == PaletteSection::Issues {
                 if issue_count >= MAX_DEFAULT_ISSUES {
                     continue;
                 }
                 issue_count += 1;
+            }
+            if item.section == PaletteSection::Memories {
+                if memory_count >= MAX_DEFAULT_MEMORIES {
+                    continue;
+                }
+                memory_count += 1;
             }
             out.push(item.clone());
         }
@@ -390,6 +486,14 @@ pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteIt
             best = Some(best.map_or(s - 30, |prev| prev.max(s - 30)));
         }
 
+        // Also match memory value text by contiguous substring / token containment
+        // so `⌘K` finds real content inside memories without scattered subsequence noise.
+        if let Some(val) = &item.memory_value_search
+            && let Some(s) = memory_value_match_score(trimmed, val)
+        {
+            best = Some(best.map_or(s, |prev| prev.max(s)));
+        }
+
         // Also match combined "id title" so multi-token queries work.
         if let Some(id) = &item.bead_id {
             let combined = format!("{id} {}", item.title);
@@ -400,13 +504,14 @@ pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteIt
 
         if let Some(score) = best {
             let mut cloned = item.clone();
-            // Gentle nudge keeping Actions/Views ahead of weak issue hits.
+            // Gentle nudge keeping Actions/Views ahead of weak issue/memory hits.
             cloned.score = score
                 + match item.section {
                     PaletteSection::Actions => 25,
                     PaletteSection::Views => 20,
                     PaletteSection::Projects => 15,
                     PaletteSection::Issues => item.score,
+                    PaletteSection::Memories => 5,
                 };
             matched.push(cloned);
         }
@@ -418,8 +523,23 @@ pub fn filter_palette_items(items: &[PaletteItem], query: &str) -> Vec<PaletteIt
             .then_with(|| a.section.cmp(&b.section))
             .then_with(|| a.title.cmp(&b.title))
     });
-    matched.truncate(MAX_FILTERED_RESULTS);
-    matched
+
+    // Cap Memories at MAX_FILTERED_MEMORIES while keeping overall list bounded.
+    let mut out = Vec::new();
+    let mut mem_count = 0usize;
+    for item in matched {
+        if item.section == PaletteSection::Memories {
+            if mem_count >= MAX_FILTERED_MEMORIES {
+                continue;
+            }
+            mem_count += 1;
+        }
+        out.push(item);
+        if out.len() >= MAX_FILTERED_RESULTS {
+            break;
+        }
+    }
+    out
 }
 
 /// Live UI state for the `⌘K` Command Palette overlay.
@@ -648,12 +768,81 @@ pub fn render_command_palette(
                 .text_color(palette.text_muted)
                 .child("→")
                 .into_any_element(),
+            PaletteItemKind::Memory(_) => {
+                let dot = item
+                    .project_color
+                    .map(|c| palette.project_color(c).0)
+                    .unwrap_or(palette.accent_primary);
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_none()
+                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                    .child(
+                        Icon::new(AssetIconName::BookOpen)
+                            .size(px(12.))
+                            .text_color(palette.text_muted),
+                    )
+                    .into_any_element()
+            }
             PaletteItemKind::Action(_) => div()
                 .flex_none()
                 .text_size(px(11.))
                 .text_color(palette.accent_primary)
                 .child("⌘")
                 .into_any_element(),
+        };
+
+        let is_memory = matches!(item.kind, PaletteItemKind::Memory(_));
+        let title_el = if is_memory {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(palette.text_primary)
+                        .child(item.title.clone()),
+                )
+                .when_some(item.memory_preview.clone(), |this, preview| {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(preview),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_weight(if is_selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(palette.text_primary)
+                .child(item.title.clone())
+                .into_any_element()
         };
 
         let row = div()
@@ -692,20 +881,7 @@ pub fn render_command_palette(
                     .flex_1()
                     .min_w_0()
                     .child(leading)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(if is_selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(palette.text_primary)
-                            .child(item.title.clone()),
-                    ),
+                    .child(title_el),
             )
             .child(
                 div()
@@ -899,7 +1075,7 @@ pub fn render_command_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beads::types::Bead;
+    use crate::beads::types::{Bead, KnowledgeSnapshot, MemoryEntry};
     use crate::config::ProjectConfig;
     use chrono::Utc;
 
@@ -949,6 +1125,24 @@ mod tests {
             }],
             Vec::new(),
             Vec::new(),
+            Utc::now(),
+        );
+        store.upsert_project_memories(
+            "bb",
+            KnowledgeSnapshot {
+                memories: vec![
+                    MemoryEntry {
+                        key: "arch.dolt-locking".into(),
+                        value: "Serialize every bd call through RepoActor".into(),
+                    },
+                    MemoryEntry {
+                        key: "cli.json-envelope".into(),
+                        value: "Always pass BD_JSON_ENVELOPE=1 for kv list".into(),
+                    },
+                ],
+                kv_entries: Vec::new(),
+            },
+            None,
             Utc::now(),
         );
 
@@ -1009,5 +1203,139 @@ mod tests {
 
         // Non-matching query returns empty list.
         assert!(filter_palette_items(&items, "zzzzqqqq").is_empty());
+    }
+
+    #[test]
+    fn command_palette_includes_knowledge_actions_and_fuzzy_matches_memories() {
+        let items = sample_items();
+
+        // Go to Knowledge and Remember New Memory appear in empty catalog.
+        let all = filter_palette_items(&items, "");
+        assert!(
+            all.iter()
+                .any(|i| matches!(i.kind, PaletteItemKind::View(ActiveView::Knowledge)))
+        );
+        assert!(all.iter().any(|i| matches!(
+            i.kind,
+            PaletteItemKind::Action(PaletteAction::RememberMemory)
+        )));
+        assert!(all.iter().any(|i| i.section == PaletteSection::Memories));
+
+        // Fuzzy match by memory key.
+        let by_key = filter_palette_items(&items, "dolt-lock");
+        assert!(by_key.iter().any(|i| {
+            matches!(&i.kind, PaletteItemKind::Memory(k) if k.project_id == "bb" && k.key == "arch.dolt-locking")
+        }));
+
+        // Fuzzy match by memory value content.
+        let by_val = filter_palette_items(&items, "BD_JSON_ENVELOPE");
+        assert!(by_val.iter().any(|i| {
+            matches!(&i.kind, PaletteItemKind::Memory(k) if k.project_id == "bb" && k.key == "cli.json-envelope")
+        }));
+
+        // Section ordering places Memories after Issues.
+        assert!(PaletteSection::Memories > PaletteSection::Issues);
+    }
+
+    #[test]
+    fn command_palette_memory_value_search_requires_contiguous_tokens() {
+        let mut config = AppConfig::default();
+        config.add_or_update_project(ProjectConfig {
+            id: "bb".into(),
+            name: "Beadboard".into(),
+            path: "/tmp/bb".into(),
+            color: ProjectColor::Emerald,
+            pinned: false,
+            enabled: true,
+            prefix: Some("BB".into()),
+        });
+        let mut store = UnifiedStore::new();
+        store.upsert_project_snapshot(
+            config.projects[0].clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Utc::now(),
+        );
+        store.upsert_project_memories(
+            "bb",
+            KnowledgeSnapshot {
+                memories: vec![
+                    MemoryEntry {
+                        key: "arch.dolt-locking".into(),
+                        value: "Serialize every bd call through RepoActor".into(),
+                    },
+                    MemoryEntry {
+                        key: "write.guard".into(),
+                        value: "Serialize Dolt lock writes".into(),
+                    },
+                    MemoryEntry {
+                        key: "ui.contrast".into(),
+                        value: "Light and Dark contrast check".into(),
+                    },
+                ],
+                kv_entries: Vec::new(),
+            },
+            None,
+            Utc::now(),
+        );
+        let items = build_palette_items(&config, &store, false, ThemeMode::System);
+        let results = filter_palette_items(&items, "lock");
+        let memory_keys: Vec<&str> = results
+            .iter()
+            .filter_map(|i| match &i.kind {
+                PaletteItemKind::Memory(k) => Some(k.key.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(memory_keys.contains(&"arch.dolt-locking"));
+        assert!(memory_keys.contains(&"write.guard"));
+        assert!(!memory_keys.contains(&"ui.contrast"));
+        assert_eq!(memory_keys.first().copied(), Some("arch.dolt-locking"));
+    }
+
+    #[test]
+    fn command_palette_caps_filtered_memories_at_fifteen() {
+        let mut config = AppConfig::default();
+        config.add_or_update_project(ProjectConfig {
+            id: "bb".into(),
+            name: "Beadboard".into(),
+            path: "/tmp/bb".into(),
+            color: ProjectColor::Emerald,
+            pinned: false,
+            enabled: true,
+            prefix: Some("BB".into()),
+        });
+        let mut store = UnifiedStore::new();
+        store.upsert_project_snapshot(
+            config.projects[0].clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Utc::now(),
+        );
+        let memories: Vec<MemoryEntry> = (0..25)
+            .map(|i| MemoryEntry {
+                key: format!("note-{i:02}"),
+                value: format!("Shared keyword content #{i}"),
+            })
+            .collect();
+        store.upsert_project_memories(
+            "bb",
+            KnowledgeSnapshot {
+                memories,
+                kv_entries: Vec::new(),
+            },
+            None,
+            Utc::now(),
+        );
+        let items = build_palette_items(&config, &store, false, ThemeMode::System);
+        let filtered = filter_palette_items(&items, "note-");
+        let mem_count = filtered
+            .iter()
+            .filter(|i| i.section == PaletteSection::Memories)
+            .count();
+        assert_eq!(mem_count, MAX_FILTERED_MEMORIES);
     }
 }

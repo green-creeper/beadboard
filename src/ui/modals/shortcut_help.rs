@@ -27,7 +27,7 @@ pub struct ShortcutSection {
     pub entries: &'static [ShortcutEntry],
 }
 
-/// All documented keyboard shortcuts grouped into four scannable sections.
+/// All documented keyboard shortcuts grouped into five scannable sections.
 pub const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
     ShortcutSection {
         title: "Navigation & Views",
@@ -56,6 +56,11 @@ pub const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
                 keys: &["5"],
                 separator: "",
                 label: "Epics & Insights",
+            },
+            ShortcutEntry {
+                keys: &["6"],
+                separator: "",
+                label: "Knowledge",
             },
             ShortcutEntry {
                 keys: &["⌘K"],
@@ -130,6 +135,36 @@ pub const SHORTCUT_SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "Knowledge",
+        entries: &[
+            ShortcutEntry {
+                keys: &["n"],
+                separator: "",
+                label: "New Memory",
+            },
+            ShortcutEntry {
+                keys: &["e"],
+                separator: "",
+                label: "Edit Memory",
+            },
+            ShortcutEntry {
+                keys: &["j", "k"],
+                separator: "/",
+                label: "Navigate Memories / KV",
+            },
+            ShortcutEntry {
+                keys: &["/"],
+                separator: "",
+                label: "Search Knowledge",
+            },
+            ShortcutEntry {
+                keys: &["⌘Enter"],
+                separator: "",
+                label: "Save Memory",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "General",
         entries: &[
             ShortcutEntry {
@@ -161,7 +196,8 @@ pub fn render_shortcut_help_modal(
     let nav_section = render_section(&SHORTCUT_SECTIONS[0], palette, &mono_font);
     let tree_section = render_section(&SHORTCUT_SECTIONS[1], palette, &mono_font);
     let create_section = render_section(&SHORTCUT_SECTIONS[2], palette, &mono_font);
-    let general_section = render_section(&SHORTCUT_SECTIONS[3], palette, &mono_font);
+    let knowledge_section = render_section(&SHORTCUT_SECTIONS[3], palette, &mono_font);
+    let general_section = render_section(&SHORTCUT_SECTIONS[4], palette, &mono_font);
 
     div()
         .id("shortcut-help-backdrop")
@@ -233,7 +269,7 @@ pub fn render_shortcut_help_modal(
                                 })),
                         ),
                 )
-                // Body: 2-column grid of 4 sections
+                // Body: 2-column grid of 5 sections
                 .child(
                     div()
                         .id("shortcut-help-body")
@@ -262,7 +298,8 @@ pub fn render_shortcut_help_modal(
                                 .min_w_0()
                                 .gap_5()
                                 .child(tree_section)
-                                .child(create_section),
+                                .child(create_section)
+                                .child(knowledge_section),
                         ),
                 )
                 // Footer
@@ -400,12 +437,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_sections_cover_four_groups_with_non_empty_bindings() {
-        assert_eq!(SHORTCUT_SECTIONS.len(), 4);
+    fn shortcut_sections_cover_five_groups_with_non_empty_bindings() {
+        assert_eq!(SHORTCUT_SECTIONS.len(), 5);
         assert_eq!(SHORTCUT_SECTIONS[0].title, "Navigation & Views");
         assert_eq!(SHORTCUT_SECTIONS[1].title, "Tree & Selection");
         assert_eq!(SHORTCUT_SECTIONS[2].title, "Create, Search & Details");
-        assert_eq!(SHORTCUT_SECTIONS[3].title, "General");
+        assert_eq!(SHORTCUT_SECTIONS[3].title, "Knowledge");
+        assert_eq!(SHORTCUT_SECTIONS[4].title, "General");
+
+        assert!(
+            SHORTCUT_SECTIONS[0]
+                .entries
+                .iter()
+                .any(|e| e.keys == ["6"] && e.label == "Knowledge")
+        );
+        for required_label in [
+            "New Memory",
+            "Edit Memory",
+            "Navigate Memories / KV",
+            "Search Knowledge",
+            "Save Memory",
+        ] {
+            assert!(
+                SHORTCUT_SECTIONS[3]
+                    .entries
+                    .iter()
+                    .any(|e| e.label == required_label),
+                "missing Knowledge shortcut {required_label:?}"
+            );
+        }
 
         for section in SHORTCUT_SECTIONS {
             assert!(!section.entries.is_empty());
